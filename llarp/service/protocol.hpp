@@ -31,6 +31,17 @@ namespace llarp
 
     constexpr std::size_t MAX_PROTOCOL_MESSAGE_SIZE = 2048 * 2;
 
+    /// android (G48): bit in ProtocolMessage::version saying "I accept frames of an established
+    /// session authenticated by a session-key MAC instead of an Ed25519 signature".  Older peers
+    /// read the version but never act on it, and are never sent MAC frames: a sender uses the MAC
+    /// on a session only after the peer has shown this bit on that session.
+    constexpr uint64_t FrameMacCapable = uint64_t{1} << 8;
+
+    /// android (G48): false if LOKINET_FRAME_MAC=0 (A/B and compatibility tests): then we neither
+    /// advertise FrameMacCapable nor send MAC frames (we still accept them).
+    bool
+    FrameMacEnabled();
+
     /// inner message
     struct ProtocolMessage
     {
@@ -45,7 +56,7 @@ namespace llarp
       Endpoint* handler = nullptr;
       ConvoTag tag;
       uint64_t seqno = 0;
-      uint64_t version = llarp::constants::proto_version;
+      uint64_t version = llarp::constants::proto_version | (FrameMacEnabled() ? FrameMacCapable : 0);
 
       /// encode metainfo for lmq endpoint auth
       std::vector<char>
@@ -121,6 +132,16 @@ namespace llarp
 
       bool
       Sign(const Identity& localIdent);
+
+      /// android (G48): like EncryptAndSign, but Z carries a keyed BLAKE2b MAC (session key,
+      /// own label) in its first 32 bytes, zeros after.  Only for established sessions whose peer
+      /// has advertised FrameMacCapable.
+      bool
+      EncryptAndMac(const ProtocolMessage& msg, const SharedSecret& sharedkey);
+
+      /// android (G48): true if Z is a valid session-key MAC of this frame
+      bool
+      VerifyMac(const SharedSecret& sharedkey) const;
 
       bool
       AsyncDecryptAndVerify(

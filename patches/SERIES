@@ -1,6 +1,6 @@
 # base: 72902c93af89b8b0eedb698318a8ec9237fa46a1
-# generated: 2026-12-19T08:03:30Z
-# sha256: 79c8fd96ab4d495ec3612261410bc8dbb7efc45845c53c671cd40328d6281cea
+# generated: 2026-12-19T10:32:09Z
+# sha256: 7f8aaf901efe1675e9953adc9ad45dfcd5800b194427e239c9c83222cc052b87
 M external/ngtcp2/lib/ngtcp2_conn.c
 M include/lokinet/lokinet_context.h
 M include/lokinet/lokinet_udp.h
@@ -44,12 +44,17 @@ M llarp/router/rc_lookup_handler.cpp
 M llarp/router/router.cpp
 M llarp/router/router.hpp
 M llarp/rpc/rpc_server.cpp
+M llarp/service/async_key_exchange.cpp
 M llarp/service/endpoint.cpp
 M llarp/service/endpoint.hpp
 M llarp/service/endpoint_state.hpp
 M llarp/service/lns_tracker.hpp
 M llarp/service/outbound_context.cpp
 M llarp/service/outbound_context.hpp
+M llarp/service/protocol.cpp
+M llarp/service/protocol.hpp
+M llarp/service/sendcontext.cpp
+M llarp/service/session.hpp
 M llarp/util/thread/annotations.hpp
 M llarp/util/time.cpp
 M llarp/util/time.hpp

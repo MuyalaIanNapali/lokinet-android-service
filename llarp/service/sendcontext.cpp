@@ -112,8 +112,10 @@ namespace llarp
       m->sender = m_Endpoint->GetIdentity().pub;
       m->tag = f->T;
       m->PutBuffer(payload);
-      m_Endpoint->Router()->QueueWork([f, m, shared, path, this] {
-        if (not f->EncryptAndSign(*m, shared, m_Endpoint->GetIdentity()))
+      const bool mac = m_Endpoint->PeerFrameMac(f->T);  // android (G48)
+      m_Endpoint->Router()->QueueWork([f, m, shared, path, mac, this] {
+        if (not(mac ? f->EncryptAndMac(*m, shared)
+                    : f->EncryptAndSign(*m, shared, m_Endpoint->GetIdentity())))
         {
           LogError(m_PathSet->Name(), " failed to sign message");
           return;

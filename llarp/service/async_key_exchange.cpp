@@ -70,7 +70,8 @@ namespace llarp
       // set sender
       self->msg.sender = self->m_LocalIdentity.pub;
       // set version
-      self->msg.version = llarp::constants::proto_version;
+      self->msg.version =
+          llarp::constants::proto_version | (FrameMacEnabled() ? FrameMacCapable : 0);  // G48
       // encrypt and sign
       if (frame->EncryptAndSign(self->msg, K, self->m_LocalIdentity))
         self->loop->call([self, frame] { AsyncKeyExchange::Result(self, frame); });

@@ -7,6 +7,9 @@
 #include "endpoint.hpp"
 #include <llarp/router/abstractrouter.hpp>
 #include <utility>
+#include <cstdlib>
+#include <string_view>
+#include <sodium/utils.h>
 
 namespace llarp
 {
@@ -205,6 +208,81 @@ namespace llarp
       auto buf = tmp.Buffer();
       CryptoManager::instance()->xchacha20(*buf, sharedkey, N);
       return bencode_decode_dict(msg, buf);
+    }
+
+    bool
+    FrameMacEnabled()
+    {
+      static const bool enabled = [] {
+        const char* e = std::getenv("LOKINET_FRAME_MAC");
+        return not(e and e[0] == '0');
+      }();
+      return enabled;
+    }
+
+    // android (G48): MAC key derived from the session key with its own label, so the encryption key
+    // is never used directly as a MAC key.
+    static SharedSecret
+    FrameMacKey(const SharedSecret& sessionKey)
+    {
+      static constexpr std::string_view label{"lokinet-android frame mac v1"};
+      SharedSecret k;
+      const llarp_buffer_t lbl{reinterpret_cast<const byte_t*>(label.data()), label.size()};
+      CryptoManager::instance()->hmac(k.data(), lbl, sessionKey);
+      return k;
+    }
+
+    // keyed BLAKE2b (32 bytes) over the frame encoded with Z zeroed, as the signature covers
+    static bool
+    ComputeFrameMac(const ProtocolFrame& frame, const SharedSecret& sessionKey, Signature& out)
+    {
+      ProtocolFrame copy = frame;
+      copy.Z.Zero();
+      std::array<byte_t, MAX_PROTOCOL_MESSAGE_SIZE> tmp;
+      llarp_buffer_t buf(tmp);
+      if (!copy.BEncode(&buf))
+        return false;
+      buf.sz = buf.cur - buf.base;
+      buf.cur = buf.base;
+      out.Zero();
+      return CryptoManager::instance()->hmac(out.data(), buf, FrameMacKey(sessionKey));
+    }
+
+    bool
+    ProtocolFrame::VerifyMac(const SharedSecret& sharedkey) const
+    {
+      // a MAC frame has zeros in the second half of Z; a real signature never does
+      for (size_t i = 32; i < Z.size(); ++i)
+        if (Z[i] != 0)
+          return false;
+      Signature expected;
+      if (not ComputeFrameMac(*this, sharedkey, expected))
+        return false;
+      return sodium_memcmp(expected.data(), Z.data(), 32) == 0;
+    }
+
+    bool
+    ProtocolFrame::EncryptAndMac(const ProtocolMessage& msg, const SharedSecret& sessionKey)
+    {
+      std::array<byte_t, MAX_PROTOCOL_MESSAGE_SIZE> tmp;
+      llarp_buffer_t buf(tmp);
+      if (!msg.BEncode(&buf))
+      {
+        LogError("message too big to encode");
+        return false;
+      }
+      buf.sz = buf.cur - buf.base;
+      buf.cur = buf.base;
+      CryptoManager::instance()->xchacha20(buf, sessionKey, N);
+      D = buf;
+      Signature mac;
+      if (not ComputeFrameMac(*this, sessionKey, mac))
+      {
+        LogError("frame too big to encode");
+        return false;
+      }
+      Z = mac;
+      return true;
     }
 
     bool
@@ -469,7 +547,9 @@ namespace llarp
               handler->ResetConvoTag(tag, path, from);
             };
 
-            if (not v->frame.Verify(v->si))
+            // android (G48): an established session's frame may carry a session-key MAC instead
+            // of a signature; check that first (cheap), else the Ed25519 signature as before.
+            if (not v->frame.VerifyMac(v->shared) and not v->frame.Verify(v->si))
             {
               LogError("Signature failure from ", v->si.Addr());
               handler->Loop()->call_soon(resetTag);
@@ -481,6 +561,8 @@ namespace llarp
               handler->Loop()->call_soon(resetTag);
               return;
             }
+            if (msg->version & FrameMacCapable)
+              handler->Loop()->call([handler, tag = v->frame.T] { handler->SetPeerFrameMac(tag); });
             callback(msg);
             RecvDataEvent ev;
             ev.fromPath = std::move(recvPath);

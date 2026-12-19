@@ -66,6 +66,10 @@ namespace llarp
     bool
     Endpoint::Configure(const NetworkConfig& conf, [[maybe_unused]] const DnsConfig& dnsConf)
     {
+      // android (G47/R12): [network] reachable for every endpoint type (TunEndpoint already set
+      // it; the embedded library's null endpoint always published its introset).
+      m_PublishIntroSet = conf.m_reachable;
+
       if (conf.m_Paths.has_value())
         numDesiredPaths = *conf.m_Paths;
 
@@ -191,6 +195,8 @@ namespace llarp
         LogWarn("failed to generate introset for endpoint ", Name());
         return;
       }
+      if (not m_PublishIntroSet)
+        return;  // android (G47/R12): not reachable: keep our introset local, don't publish it
       if (PublishIntroSet(*maybe, Router()))
       {
         LogInfo("(re)publishing introset for endpoint ", Name());
@@ -596,6 +602,27 @@ namespace llarp
         return false;
       secret = itr->second.sharedKey;
       return true;
+    }
+
+    void
+    Endpoint::SetPeerFrameMac(const ConvoTag& tag)
+    {
+      if (not FrameMacEnabled())
+        return;
+      if (auto itr = Sessions().find(tag); itr != Sessions().end() and not itr->second.peerFrameMac)
+      {
+        itr->second.peerFrameMac = true;
+        LogInfo(Name(), " peer supports frame MACs on T=", tag);
+      }
+    }
+
+    bool
+    Endpoint::PeerFrameMac(const ConvoTag& tag) const
+    {
+      if (not FrameMacEnabled())
+        return false;
+      auto itr = Sessions().find(tag);
+      return itr != Sessions().end() and itr->second.peerFrameMac;
     }
 
     void
@@ -2015,8 +2042,10 @@ namespace llarp
           f.S = m->seqno;
           f.F = p->intro.pathID;
           transfer->P = replyIntro.pathID;
-          Router()->QueueWork([transfer, p, m, K, this]() {
-            if (not transfer->T.EncryptAndSign(*m, K, m_Identity))
+          const bool mac = PeerFrameMac(f.T);  // android (G48)
+          Router()->QueueWork([transfer, p, m, K, mac, this]() {
+            if (not(mac ? transfer->T.EncryptAndMac(*m, K)
+                        : transfer->T.EncryptAndSign(*m, K, m_Identity)))
             {
               LogError("failed to encrypt and sign for sessionn T=", transfer->T.T);
               return;

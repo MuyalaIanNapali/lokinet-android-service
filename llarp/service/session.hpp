@@ -33,6 +33,10 @@ namespace llarp
       bool inbound = false;
       bool forever = false;
 
+      /// android (G48): the peer advertised FrameMacCapable on this session, so our frames on it
+      /// may carry a session-key MAC instead of an Ed25519 signature
+      bool peerFrameMac = false;
+
       Duration_t lastSend{};
       Duration_t lastRecv{};
 

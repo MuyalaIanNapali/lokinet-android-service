@@ -728,7 +728,7 @@
    int EXPORT
    lokinet_add_bootstrap_rc(const char* data, size_t datalen, struct lokinet_context* ctx)
    {
-@@ -538,15 +670,43 @@
+@@ -538,15 +670,50 @@
      if (not ctx)
        return -1;
      auto lock = ctx->acquire();
@@ -745,6 +745,13 @@
 +    {
 +      const char* iw = std::getenv("LOKINET_INLINE_WORK");
 +      ctx->config->router.m_inlineWork = not(iw and iw[0] == '0');
++    }
++    // android (G47/R12): whether this client publishes its own introset (needed only if others
++    // must find it by address). Default: publish, as before; LOKINET_PUBLISH_INTROSET=0 turns it
++    // off (being tested: server pushes to an idle client must still arrive).
++    {
++      const char* pi = std::getenv("LOKINET_PUBLISH_INTROSET");
++      ctx->config->network.m_reachable = not(pi and pi[0] == '0');
 +    }
 +    // Finding G31: the caller used to poll ctx->impl->IsUp() while this thread was still
 +    // assigning ctx->impl->router in Setup() (a data race on the router pointer).  Instead the
@@ -774,7 +781,7 @@
  #ifdef SIG_PIPE
          signal(SIG_PIPE, SIGIGN);
  #endif
-@@ -554,17 +714,12 @@
+@@ -554,17 +721,12 @@
        }
        catch (std::exception& ex)
        {
@@ -795,7 +802,7 @@
    }
  
    int EXPORT
-@@ -573,11 +728,16 @@
+@@ -573,11 +735,16 @@
      if (ctx == nullptr)
        return -3;
      auto lock = ctx->acquire();
@@ -816,7 +823,7 @@
    }
  
    int EXPORT
-@@ -585,20 +745,30 @@
+@@ -585,20 +752,30 @@
    {
      if (ctx == nullptr)
        return -1;
@@ -857,7 +864,7 @@
    }
  
    void EXPORT
-@@ -671,6 +841,21 @@
+@@ -671,6 +848,21 @@
          stream_error(result, EINVAL);
          return;
        }
@@ -879,7 +886,7 @@
        auto call = [&promise,
                     ctx,
                     result,
-@@ -703,7 +888,7 @@
+@@ -703,7 +895,7 @@
          }
          catch (std::exception& ex)
          {
@@ -888,7 +895,7 @@
            stream_error(result, ECANCELED);
          }
          catch (int err)
-@@ -746,8 +931,10 @@
+@@ -746,8 +938,10 @@
    int EXPORT
    lokinet_inbound_stream(uint16_t port, struct lokinet_context* ctx)
    {
@@ -901,7 +908,7 @@
    }
  
    int EXPORT
-@@ -1012,17 +1199,38 @@
+@@ -1012,17 +1206,38 @@
            }
          }
        }
@@ -947,7 +954,7 @@
        {
          void* flow_data{nullptr};
          int flow_timeoutseconds{};
-@@ -1048,6 +1256,7 @@
+@@ -1048,6 +1263,7 @@
    {
      llarp::log::clear_sinks();
      llarp::log::add_sink(std::make_shared<llarp::logging::CallbackSink_mt>(func, sync, user));
@@ -2987,9 +2994,32 @@
                          [&](auto&& addr) { localAddress = addr.ToString(); }, ep->LocalAddress());
                      result["addr"] = localAddress + ":" + std::to_string(port);
                      if (not srvProto.empty())
+--- a/llarp/service/async_key_exchange.cpp
++++ b/llarp/service/async_key_exchange.cpp
+@@ -70,7 +70,8 @@
+       // set sender
+       self->msg.sender = self->m_LocalIdentity.pub;
+       // set version
+-      self->msg.version = llarp::constants::proto_version;
++      self->msg.version =
++          llarp::constants::proto_version | (FrameMacEnabled() ? FrameMacCapable : 0);  // G48
+       // encrypt and sign
+       if (frame->EncryptAndSign(self->msg, K, self->m_LocalIdentity))
+         self->loop->call([self, frame] { AsyncKeyExchange::Result(self, frame); });
 --- a/llarp/service/endpoint.cpp
 +++ b/llarp/service/endpoint.cpp
-@@ -88,6 +88,29 @@
+@@ -66,6 +66,10 @@
+     bool
+     Endpoint::Configure(const NetworkConfig& conf, [[maybe_unused]] const DnsConfig& dnsConf)
+     {
++      // android (G47/R12): [network] reachable for every endpoint type (TunEndpoint already set
++      // it; the embedded library's null endpoint always published its introset).
++      m_PublishIntroSet = conf.m_reachable;
++
+       if (conf.m_Paths.has_value())
+         numDesiredPaths = *conf.m_Paths;
+ 
+@@ -88,6 +92,29 @@
          m_StartupLNSMappings[name] = std::make_pair(range, auth);
        });
  
@@ -3019,7 +3049,16 @@
        return m_state->Configure(conf);
      }
  
-@@ -335,6 +358,9 @@
+@@ -168,6 +195,8 @@
+         LogWarn("failed to generate introset for endpoint ", Name());
+         return;
+       }
++      if (not m_PublishIntroSet)
++        return;  // android (G47/R12): not reachable: keep our introset local, don't publish it
+       if (PublishIntroSet(*maybe, Router()))
+       {
+         LogInfo("(re)publishing introset for endpoint ", Name());
+@@ -335,6 +364,9 @@
        }
        // decay introset lookup filter
        m_IntrosetLookupFilter.Decay(now);
@@ -3029,7 +3068,35 @@
        // expire name cache
        m_state->nameCache.Decay(now);
        // expire snode sessions
-@@ -778,6 +804,16 @@
+@@ -573,6 +605,27 @@
+     }
+ 
+     void
++    Endpoint::SetPeerFrameMac(const ConvoTag& tag)
++    {
++      if (not FrameMacEnabled())
++        return;
++      if (auto itr = Sessions().find(tag); itr != Sessions().end() and not itr->second.peerFrameMac)
++      {
++        itr->second.peerFrameMac = true;
++        LogInfo(Name(), " peer supports frame MACs on T=", tag);
++      }
++    }
++
++    bool
++    Endpoint::PeerFrameMac(const ConvoTag& tag) const
++    {
++      if (not FrameMacEnabled())
++        return false;
++      auto itr = Sessions().find(tag);
++      return itr != Sessions().end() and itr->second.peerFrameMac;
++    }
++
++    void
+     Endpoint::PutCachedSessionKeyFor(const ConvoTag& tag, const SharedSecret& k)
+     {
+       auto itr = Sessions().find(tag);
+@@ -778,6 +831,16 @@
        if (not m_PublishIntroSet)
          return false;
  
@@ -3046,7 +3113,7 @@
        const auto lastEventAt = std::max(m_state->m_LastPublishAttempt, m_state->m_LastPublish);
        const auto next_pub = lastEventAt
            + (m_state->m_IntroSet.HasStaleIntros(now, path::intro_stale_threshold)
-@@ -1011,7 +1047,7 @@
+@@ -1011,7 +1074,7 @@
        auto maybeInvalidateCache = [handler, &cache, name](auto result) {
          if (result)
          {
@@ -3055,7 +3122,7 @@
                [&result, &cache, name](auto&& value) {
                  if (value.IsZero())
                  {
-@@ -1312,6 +1348,27 @@
+@@ -1312,6 +1375,27 @@
      }
  
      void
@@ -3083,7 +3150,7 @@
      Endpoint::ResetConvoTag(ConvoTag tag, path::Path_ptr p, PathID_t from)
      {
        // send reset convo tag message
-@@ -1347,8 +1404,20 @@
+@@ -1347,8 +1431,20 @@
        }
        if (not frame.AsyncDecryptAndVerify(Router()->loop(), p, m_Identity, this))
        {
@@ -3104,7 +3171,7 @@
        return true;
      }
  
-@@ -1577,7 +1646,7 @@
+@@ -1577,7 +1673,7 @@
  
          auto session = std::make_shared<exit::SNodeSession>(
              snode,
@@ -3113,7 +3180,7 @@
                net::IPPacket pkt;
                if (not pkt.Load(buf))
                  return false;
-@@ -1742,6 +1811,15 @@
+@@ -1742,6 +1838,15 @@
        {
          llarp_time_t rtt = 30s;
          std::optional<ConvoTag> ret = std::nullopt;
@@ -3129,7 +3196,7 @@
          for (const auto& [tag, session] : Sessions())
          {
            if (tag.IsZero())
-@@ -1752,6 +1830,8 @@
+@@ -1752,6 +1857,8 @@
              {
                return tag;
              }
@@ -3138,7 +3205,20 @@
              if (session.inbound)
              {
                auto path = GetPathByRouter(session.replyIntro.router);
-@@ -2006,7 +2086,7 @@
+@@ -1935,8 +2042,10 @@
+           f.S = m->seqno;
+           f.F = p->intro.pathID;
+           transfer->P = replyIntro.pathID;
+-          Router()->QueueWork([transfer, p, m, K, this]() {
+-            if (not transfer->T.EncryptAndSign(*m, K, m_Identity))
++          const bool mac = PeerFrameMac(f.T);  // android (G48)
++          Router()->QueueWork([transfer, p, m, K, mac, this]() {
++            if (not(mac ? transfer->T.EncryptAndMac(*m, K)
++                        : transfer->T.EncryptAndSign(*m, K, m_Identity)))
+             {
+               LogError("failed to encrypt and sign for sessionn T=", transfer->T.T);
+               return;
+@@ -2006,7 +2115,7 @@
      Endpoint::SendToOrQueue(
          const std::variant<Address, RouterID>& addr, const llarp_buffer_t& data, ProtocolType t)
      {
@@ -3168,7 +3248,20 @@
        ConvoTagTX(const ConvoTag& remote) override;
  
        void
-@@ -575,6 +578,11 @@
+@@ -416,6 +419,12 @@
+       std::optional<uint64_t>
+       GetSeqNoForConvo(const ConvoTag& tag);
+ 
++      /// android (G48): loop thread only
++      void
++      SetPeerFrameMac(const ConvoTag& tag);
++      bool
++      PeerFrameMac(const ConvoTag& tag) const;
++
+       /// count unique endpoints we are talking to
+       size_t
+       UniqueEndpoints() const;
+@@ -575,6 +584,11 @@
  
        /// for rate limiting introset lookups
        util::DecayingHashSet<Address> m_IntrosetLookupFilter;
@@ -3317,6 +3410,194 @@
        std::vector<std::function<void(OutboundContext*)>> m_ReadyHooks;
        llarp_time_t m_LastIntrosetUpdateAt = 0s;
        llarp_time_t m_LastKeepAliveAt = 0s;
+--- a/llarp/service/protocol.cpp
++++ b/llarp/service/protocol.cpp
+@@ -7,6 +7,9 @@
+ #include "endpoint.hpp"
+ #include <llarp/router/abstractrouter.hpp>
+ #include <utility>
++#include <cstdlib>
++#include <string_view>
++#include <sodium/utils.h>
+ 
+ namespace llarp
+ {
+@@ -208,6 +211,81 @@
+     }
+ 
+     bool
++    FrameMacEnabled()
++    {
++      static const bool enabled = [] {
++        const char* e = std::getenv("LOKINET_FRAME_MAC");
++        return not(e and e[0] == '0');
++      }();
++      return enabled;
++    }
++
++    // android (G48): MAC key derived from the session key with its own label, so the encryption key
++    // is never used directly as a MAC key.
++    static SharedSecret
++    FrameMacKey(const SharedSecret& sessionKey)
++    {
++      static constexpr std::string_view label{"lokinet-android frame mac v1"};
++      SharedSecret k;
++      const llarp_buffer_t lbl{reinterpret_cast<const byte_t*>(label.data()), label.size()};
++      CryptoManager::instance()->hmac(k.data(), lbl, sessionKey);
++      return k;
++    }
++
++    // keyed BLAKE2b (32 bytes) over the frame encoded with Z zeroed, as the signature covers
++    static bool
++    ComputeFrameMac(const ProtocolFrame& frame, const SharedSecret& sessionKey, Signature& out)
++    {
++      ProtocolFrame copy = frame;
++      copy.Z.Zero();
++      std::array<byte_t, MAX_PROTOCOL_MESSAGE_SIZE> tmp;
++      llarp_buffer_t buf(tmp);
++      if (!copy.BEncode(&buf))
++        return false;
++      buf.sz = buf.cur - buf.base;
++      buf.cur = buf.base;
++      out.Zero();
++      return CryptoManager::instance()->hmac(out.data(), buf, FrameMacKey(sessionKey));
++    }
++
++    bool
++    ProtocolFrame::VerifyMac(const SharedSecret& sharedkey) const
++    {
++      // a MAC frame has zeros in the second half of Z; a real signature never does
++      for (size_t i = 32; i < Z.size(); ++i)
++        if (Z[i] != 0)
++          return false;
++      Signature expected;
++      if (not ComputeFrameMac(*this, sharedkey, expected))
++        return false;
++      return sodium_memcmp(expected.data(), Z.data(), 32) == 0;
++    }
++
++    bool
++    ProtocolFrame::EncryptAndMac(const ProtocolMessage& msg, const SharedSecret& sessionKey)
++    {
++      std::array<byte_t, MAX_PROTOCOL_MESSAGE_SIZE> tmp;
++      llarp_buffer_t buf(tmp);
++      if (!msg.BEncode(&buf))
++      {
++        LogError("message too big to encode");
++        return false;
++      }
++      buf.sz = buf.cur - buf.base;
++      buf.cur = buf.base;
++      CryptoManager::instance()->xchacha20(buf, sessionKey, N);
++      D = buf;
++      Signature mac;
++      if (not ComputeFrameMac(*this, sessionKey, mac))
++      {
++        LogError("frame too big to encode");
++        return false;
++      }
++      Z = mac;
++      return true;
++    }
++
++    bool
+     ProtocolFrame::Sign(const Identity& localIdent)
+     {
+       Z.Zero();
+@@ -469,7 +547,9 @@
+               handler->ResetConvoTag(tag, path, from);
+             };
+ 
+-            if (not v->frame.Verify(v->si))
++            // android (G48): an established session's frame may carry a session-key MAC instead
++            // of a signature; check that first (cheap), else the Ed25519 signature as before.
++            if (not v->frame.VerifyMac(v->shared) and not v->frame.Verify(v->si))
+             {
+               LogError("Signature failure from ", v->si.Addr());
+               handler->Loop()->call_soon(resetTag);
+@@ -481,6 +561,8 @@
+               handler->Loop()->call_soon(resetTag);
+               return;
+             }
++            if (msg->version & FrameMacCapable)
++              handler->Loop()->call([handler, tag = v->frame.T] { handler->SetPeerFrameMac(tag); });
+             callback(msg);
+             RecvDataEvent ev;
+             ev.fromPath = std::move(recvPath);
+--- a/llarp/service/protocol.hpp
++++ b/llarp/service/protocol.hpp
+@@ -31,6 +31,17 @@
+ 
+     constexpr std::size_t MAX_PROTOCOL_MESSAGE_SIZE = 2048 * 2;
+ 
++    /// android (G48): bit in ProtocolMessage::version saying "I accept frames of an established
++    /// session authenticated by a session-key MAC instead of an Ed25519 signature".  Older peers
++    /// read the version but never act on it, and are never sent MAC frames: a sender uses the MAC
++    /// on a session only after the peer has shown this bit on that session.
++    constexpr uint64_t FrameMacCapable = uint64_t{1} << 8;
++
++    /// android (G48): false if LOKINET_FRAME_MAC=0 (A/B and compatibility tests): then we neither
++    /// advertise FrameMacCapable nor send MAC frames (we still accept them).
++    bool
++    FrameMacEnabled();
++
+     /// inner message
+     struct ProtocolMessage
+     {
+@@ -45,7 +56,7 @@
+       Endpoint* handler = nullptr;
+       ConvoTag tag;
+       uint64_t seqno = 0;
+-      uint64_t version = llarp::constants::proto_version;
++      uint64_t version = llarp::constants::proto_version | (FrameMacEnabled() ? FrameMacCapable : 0);
+ 
+       /// encode metainfo for lmq endpoint auth
+       std::vector<char>
+@@ -122,6 +133,16 @@
+       bool
+       Sign(const Identity& localIdent);
+ 
++      /// android (G48): like EncryptAndSign, but Z carries a keyed BLAKE2b MAC (session key,
++      /// own label) in its first 32 bytes, zeros after.  Only for established sessions whose peer
++      /// has advertised FrameMacCapable.
++      bool
++      EncryptAndMac(const ProtocolMessage& msg, const SharedSecret& sharedkey);
++
++      /// android (G48): true if Z is a valid session-key MAC of this frame
++      bool
++      VerifyMac(const SharedSecret& sharedkey) const;
++
+       bool
+       AsyncDecryptAndVerify(
+           EventLoop_ptr loop,
+--- a/llarp/service/sendcontext.cpp
++++ b/llarp/service/sendcontext.cpp
+@@ -112,8 +112,10 @@
+       m->sender = m_Endpoint->GetIdentity().pub;
+       m->tag = f->T;
+       m->PutBuffer(payload);
+-      m_Endpoint->Router()->QueueWork([f, m, shared, path, this] {
+-        if (not f->EncryptAndSign(*m, shared, m_Endpoint->GetIdentity()))
++      const bool mac = m_Endpoint->PeerFrameMac(f->T);  // android (G48)
++      m_Endpoint->Router()->QueueWork([f, m, shared, path, mac, this] {
++        if (not(mac ? f->EncryptAndMac(*m, shared)
++                    : f->EncryptAndSign(*m, shared, m_Endpoint->GetIdentity())))
+         {
+           LogError(m_PathSet->Name(), " failed to sign message");
+           return;
+--- a/llarp/service/session.hpp
++++ b/llarp/service/session.hpp
+@@ -33,6 +33,10 @@
+       bool inbound = false;
+       bool forever = false;
+ 
++      /// android (G48): the peer advertised FrameMacCapable on this session, so our frames on it
++      /// may carry a session-key MAC instead of an Ed25519 signature
++      bool peerFrameMac = false;
++
+       Duration_t lastSend{};
+       Duration_t lastRecv{};
+ 
 --- a/llarp/util/thread/annotations.hpp
 +++ b/llarp/util/thread/annotations.hpp
 @@ -1,5 +1,4 @@

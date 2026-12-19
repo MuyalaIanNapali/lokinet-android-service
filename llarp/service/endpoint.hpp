@@ -419,6 +419,12 @@ namespace llarp
       std::optional<uint64_t>
       GetSeqNoForConvo(const ConvoTag& tag);
 
+      /// android (G48): loop thread only
+      void
+      SetPeerFrameMac(const ConvoTag& tag);
+      bool
+      PeerFrameMac(const ConvoTag& tag) const;
+
       /// count unique endpoints we are talking to
       size_t
       UniqueEndpoints() const;

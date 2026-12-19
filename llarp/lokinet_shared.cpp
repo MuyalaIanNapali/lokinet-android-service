@@ -682,6 +682,13 @@ extern "C"
       const char* iw = std::getenv("LOKINET_INLINE_WORK");
       ctx->config->router.m_inlineWork = not(iw and iw[0] == '0');
     }
+    // android (G47/R12): whether this client publishes its own introset (needed only if others
+    // must find it by address). Default: publish, as before; LOKINET_PUBLISH_INTROSET=0 turns it
+    // off (being tested: server pushes to an idle client must still arrive).
+    {
+      const char* pi = std::getenv("LOKINET_PUBLISH_INTROSET");
+      ctx->config->network.m_reachable = not(pi and pi[0] == '0');
+    }
     // Finding G31: the caller used to poll ctx->impl->IsUp() while this thread was still
     // assigning ctx->impl->router in Setup() (a data race on the router pointer).  Instead the
     // runner signals once the loop is actually running (call_soon only runs inside the loop,

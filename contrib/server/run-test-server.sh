@@ -10,7 +10,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 daemon=${DAEMON:-"$HOME/AndroidStudioProjects/lokinet-daemon-build/build/daemon/lokinet"}
-hops=${1:-4}
+hops=${1:-2}   # plan R10 (2026-12-19): 2 server hops
 
 ctx=$(mktemp -d)
 trap 'rm -rf "$ctx"' EXIT

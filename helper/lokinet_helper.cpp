@@ -669,7 +669,7 @@ namespace
     [[noreturn]] void usage_exit(const std::string& msg)
     {
         auto s = "liblokinet_helper: " + msg +
-            "\nusage: liblokinet_helper.so --data-dir <dir> [--log-level info|debug|warn] [--netid lokinet]\n";
+            "\nusage: liblokinet_helper.so --data-dir <dir> [--log-level info|debug|warn] [--netid lokinet] [--hops 1-8]\n";
         write_stderr(s.data(), s.size());
         std::_Exit(2);
     }
@@ -681,6 +681,9 @@ int main(int argc, char** argv)
     std::signal(SIGPIPE, SIG_IGN);
 
     std::string data_dir, log_level = "info", netid;
+    // Relays per path for this client (plan R10, decided 2026-12-19: 2 client + 2 server hops, for
+    // latency; Lokinet's default is 4).  --hops overrides.
+    int hops = 2;
     for (int i = 1; i < argc; i++)
     {
         std::string a = argv[i];
@@ -695,6 +698,15 @@ int main(int argc, char** argv)
             log_level = need();
         else if (a == "--netid")
             netid = need();
+        else if (a == "--hops")
+        {
+            auto v = need();
+            char* end = nullptr;
+            long n = std::strtol(v.c_str(), &end, 10);
+            if (end == v.c_str() || *end != '\0' || n < 1 || n > 8)
+                usage_exit("--hops must be 1-8");
+            hops = static_cast<int>(n);
+        }
         else
             usage_exit("unknown flag " + a);
     }
@@ -722,6 +734,11 @@ int main(int argc, char** argv)
     if (int err = lokinet_set_data_dir(data_dir.c_str(), g_ctx))
     {
         emit(json{{"ev", "state"}, {"value", "failed"}, {"message", std::string{"data dir: "} + std::strerror(err)}});
+        return 1;
+    }
+    if (lokinet_set_path_hops(hops, g_ctx) != 0)
+    {
+        emit(json{{"ev", "state"}, {"value", "failed"}, {"message", "bad hop count"}});
         return 1;
     }
     // No lokinet_set_keyfile(): the client .loki address is ephemeral (contract §2).
