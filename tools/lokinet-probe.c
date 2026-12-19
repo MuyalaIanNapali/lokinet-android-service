@@ -585,6 +585,7 @@ int main(int argc, char** argv)
         if (err)
         {
             out("RESULT FAIL udp bind: %s\n", strerror(err));
+            lokinet_context_free(ctx);  // stop Lokinet's threads before exit() runs destructors
             return EXIT_FAIL;
         }
         st.remote.socket_id = br.socket_id;
@@ -594,6 +595,8 @@ int main(int argc, char** argv)
             if (now_ms() - te > 60000)
             {
                 out("RESULT FAIL udp establish: %s\n", strerror(err));
+                lokinet_udp_close(br.socket_id, ctx);
+                lokinet_context_free(ctx);  // stop Lokinet's threads before exit() runs destructors
                 return EXIT_FAIL;
             }
             usleep(100000);

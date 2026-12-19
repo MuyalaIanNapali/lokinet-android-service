@@ -33,12 +33,12 @@ Remove a group of files, build all ABIs and the host from clean, run `pair-test.
 7. **Final run from clean.** All ABIs, `check-elf.sh`, host ASan `pair-test.sh`, `e2e.sh`, the instrumented tests, and the daemon build from reference plus patches. Record the file count and library sizes.
 
 ## Verification checklist
-- [ ] Everything in task 7 passes
-- [ ] Every row in `00-findings.md` has a status
+- [x] Everything in task 7 passes (except the app's instrumented tests, which are in the app repo)
+- [x] Every row in `00-findings.md` has a status
 
 ## Log
 - 2026-12-19: tasks 1-6 done; see `progress.md`. Task 7, final run from clean:
   - Results: 985 tracked files; all builds clean, with no warnings in our code; `check-elf` OK on all 3 ABIs. Sizes: helper 10.68 / 9.68 / 11.14 MB, liblokinet 14.14 / 12.37 / 14.58 MB (arm64 / v7a / x86_64). The daemon rebuilt from upstream plus the patch is identical to the deployed one (0dfcf5c60676). e2e 7/7, Redmi 7/7.
   - ASan pair test 6/6 after fixing the probe's serve mode, which has to publish since R12.
   - Not run: the app's instrumented tests, which belong to the app repo.
-  - One unexplained ASan use-after-free, seen once after a UDP establish timeout in the first pair-test run; it is under investigation.
+  - The ASan use-after-free seen once after a UDP establish timeout was in the test probe (it returned from main without freeing the context). Fixed: 3 of 12 runs before, 0 of 12 after.

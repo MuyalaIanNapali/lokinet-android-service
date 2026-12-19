@@ -855,3 +855,8 @@ The current patch set has 8 modified files (`make-patches.sh`): `lokinet_shared.
     - ASan pair test rerun with the fixed probe (`p7-pair-asan2`): **6 of 6 PASS, 0 ASan reports**. Both serving probes published their introsets.
     - The use-after-free didn't come back in 3 runs of the same timeout case (a UDP client to an unreachable address). 12 more runs are going, with ASan writing its report to a file.
     - Not run here: the app's instrumented tests. They belong to the app repo.
+    - **The use-after-free was in the test probe, not the library.**
+      - Cause: after `lokinet_context_start`, the probe's UDP bind and establish failure paths returned from `main` without `lokinet_context_free`. `exit()` then ran static destructors while Lokinet's threads were still running.
+      - Reproduced 3 of 12 times under ASan (a UDP client to an unreachable address). The report always died before its stack could be printed, because the process exited mid-report. gdb changed the timing too much: 0 of 10 hits.
+      - Fix: both paths now close the UDP socket and free the context first. After the fix, 0 of 12.
+      - The helper was not affected: it frees the context and then calls `_Exit`.
