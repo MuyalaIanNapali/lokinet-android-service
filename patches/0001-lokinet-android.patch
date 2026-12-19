@@ -1,0 +1,3386 @@
+--- a/external/ngtcp2/lib/ngtcp2_conn.c
++++ b/external/ngtcp2/lib/ngtcp2_conn.c
+@@ -1661,32 +1661,19 @@
+ }
+ 
+ /*
+- * pktns_select_pkt_numlen selects shortest packet number encoding for
+- * the next packet number based on the largest acknowledged packet
+- * number.  It returns the number of bytes to encode the packet
+- * number.
++ * pktns_select_pkt_numlen returns the number of bytes to encode the
++ * next packet number: always 4 in Lokinet (see below).
+  */
+ static size_t pktns_select_pkt_numlen(ngtcp2_pktns *pktns) {
+-  int64_t pkt_num = pktns->tx.last_pkt_num + 1;
+-  ngtcp2_rtb *rtb = &pktns->rtb;
+-  int64_t n = pkt_num - rtb->largest_acked_tx_pkt_num;
+-
+-  if (NGTCP2_MAX_PKT_NUM / 2 < n) {
+-    return 4;
+-  }
+-
+-  n = n * 2 - 1;
+-
+-  if (n > 0xffffff) {
+-    return 4;
+-  }
+-  if (n > 0xffff) {
+-    return 3;
+-  }
+-  if (n > 0xff) {
+-    return 2;
+-  }
+-  return 1;
++  /* Lokinet (finding G15): always encode the full 4 bytes.  Lokinet runs QUIC with null
++     packet protection, so a packet whose truncated number is mis-reconstructed by the
++     receiver (reordered by more than half the encoding window, common on onion paths) is
++     not dropped by an AEAD failure as in normal QUIC: it is accepted under a future packet
++     number, and the peer's later ACK of that number is rejected as "ACK of unsent packet"
++     (NGTCP2_ERR_PROTO), stalling the connection.  The receiver reads the length from the
++     header, so this is compatible with unpatched peers; cost: at most 3 bytes per packet. */
++  (void)pktns;
++  return 4;
+ }
+ 
+ /*
+--- a/include/lokinet/lokinet_context.h
++++ b/include/lokinet/lokinet_context.h
+@@ -50,6 +50,39 @@
+   int EXPORT
+   lokinet_add_bootstrap_rc(const char*, size_t, struct lokinet_context*);
+ 
++  /// Keep Lokinet's node database (known routers) in `path`/nodedb so a later start is a warm start
++  /// instead of a full bootstrap.  Creates `path` if needed.  No identity key is stored there
++  /// unless lokinet_set_keyfile() is also used.  Call before lokinet_context_start().
++  /// Without this call nothing is written to disk.
++  /// Returns 0, or an errno value (EINVAL, EBUSY if already started, EACCES if not writable, EIO).
++  /// Tell Lokinet the device's network changed (new default network, regained connectivity, or
++  /// resumed after a long pause).  Drops link sessions bound to the old network and rebuilds
++  /// paths.  Safe from any thread; calls within 2 s of the previous one are ignored.  Open stream
++  /// tunnel ports stay valid; connections through them may need to be retried.
++  void EXPORT
++  lokinet_network_changed(struct lokinet_context*);
++
++  int EXPORT
++  lokinet_set_data_dir(const char* path, struct lokinet_context*);
++
++  /// Number of relays per path (1-8, default 4), as [network]:hops.  Fewer hops lower latency
++  /// at the cost of anonymity.  Call before lokinet_context_start().  Returns 0 or an errno.
++  int EXPORT
++  lokinet_set_path_hops(int hops, struct lokinet_context*);
++
++  /// Number of relays to keep link sessions with, as [router]:min-connections/max-connections
++  /// (client defaults 4/6; min >= 4, max >= min and >= 6, both <= 64).  Paths can only start at
++  /// an established outbound session that is not a bootstrap node, so more sessions mean more
++  /// first-hop choices.  Call before lokinet_context_start().  Returns 0 or an errno.
++  int EXPORT
++  lokinet_set_router_connections(int min_connections, int max_connections, struct lokinet_context*);
++
++  /// Persist this context's identity (its .loki address) in the key file `path`, creating it on
++  /// first use.  For servers and tests only: a client that wants an ephemeral address must NOT
++  /// call this.  Call before lokinet_context_start().  Returns 0, or an errno value.
++  int EXPORT
++  lokinet_set_keyfile(const char* path, struct lokinet_context*);
++
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/include/lokinet/lokinet_udp.h
++++ b/include/lokinet/lokinet_udp.h
+@@ -81,7 +81,10 @@
+   ///
+   /// @param ctx the lokinet context to use
+   ///
+-  /// @return 0 on success, non zero errno on fail
++  /// Blocks the calling thread (never the lokinet event loop) for at most ~30 seconds.
++  ///
++  /// @return 0 on success, non zero errno on fail: ETIMEDOUT when no path to the remote was
++  /// found in time (retrying is fine), EHOSTUNREACH for an unknown socket_id
+   int EXPORT
+   lokinet_udp_establish(
+       lokinet_udp_create_flow_func create_flow,
+--- a/llarp/config/config.cpp
++++ b/llarp/config/config.cpp
+@@ -85,7 +85,7 @@
+         Comment{
+             "Minimum number of routers lokinet will attempt to maintain connections to.",
+         },
+-        [=](int arg) {
++        [=, this](int arg) {
+           if (arg < minConnections)
+             throw std::invalid_argument{
+                 fmt::format("min-connections must be >= {}", minConnections)};
+@@ -102,7 +102,7 @@
+         Comment{
+             "Maximum number (hard limit) of routers lokinet will be connected to at any time.",
+         },
+-        [=](int arg) {
++        [=, this](int arg) {
+           if (arg < maxConnections)
+             throw std::invalid_argument{
+                 fmt::format("max-connections must be >= {}", maxConnections)};
+@@ -317,6 +317,39 @@
+ 
+     conf.defineOption<std::string>(
+         "network",
++        "quic-listen",
++        ClientOnly,
++        MultiValue,
++        Comment{
++            "Accept incoming QUIC stream tunnels (lokinet_outbound_stream / lokinet-vpn) to this",
++            "port and connect them to a local TCP service.  Either just a port, e.g. 443, which",
++            "connects to 127.0.0.1:443, or PORT=HOST:PORT, e.g. 443=10.67.0.1:8443.",
++            "May be given multiple times.  Without any quic-listen (and without the quic_listener",
++            "RPC), incoming stream tunnels are refused.",
++        },
++        [this](std::string arg) {
++          if (arg.empty())
++            return;
++          std::string_view a{arg};
++          std::string_view port_part = a, target_part;
++          if (auto eq = a.find('='); eq != std::string_view::npos)
++          {
++            port_part = a.substr(0, eq);
++            target_part = a.substr(eq + 1);
++          }
++          uint16_t port = 0;
++          if (not llarp::parse_int(port_part, port) or port == 0)
++            throw std::invalid_argument{"[network]:quic-listen: invalid port in '" + arg + "'"};
++          SockAddr target{
++              target_part.empty() ? "127.0.0.1:" + std::to_string(port) : std::string{target_part}};
++          if (target.getPort() == 0)
++            throw std::invalid_argument{
++                "[network]:quic-listen: target needs an explicit port in '" + arg + "'"};
++          m_quicListen.emplace_back(port, std::move(target));
++        });
++
++    conf.defineOption<std::string>(
++        "network",
+         "auth",
+         ClientOnly,
+         Comment{
+@@ -812,7 +845,7 @@
+             "Upstream resolver(s) to use as fallback for non-loki addresses.",
+             "Multiple values accepted.",
+         },
+-        [=, first = true](std::string arg) mutable {
++        [=, this, first = true](std::string arg) mutable {
+           if (first)
+           {
+             m_upstreamDNS.clear();
+@@ -857,7 +890,7 @@
+         Comment{
+             "Address to bind to for handling DNS requests.",
+         },
+-        [=](std::string arg) {
++        [=, this](std::string arg) {
+           SockAddr addr{arg};
+           // set dns port if no explicit port specified
+           // explicit :0 allowed
+@@ -871,7 +904,7 @@
+         "add-hosts",
+         ClientOnly,
+         Comment{"Add a hosts file to the dns resolver", "For use with client side dns filtering"},
+-        [=](fs::path path) {
++        [=, this](fs::path path) {
+           if (path.empty())
+             return;
+           if (not fs::exists(path))
+@@ -1293,7 +1326,7 @@
+         "unique-range-size",
+         DefaultUniqueCIDR,
+         ClientOnly,
+-        [=](int arg) {
++        [=, this](int arg) {
+           if (arg == 0)
+           {
+             m_UniqueHopsNetmaskSize = arg;
+--- a/llarp/config/config.hpp
++++ b/llarp/config/config.hpp
+@@ -114,6 +114,9 @@
+ 
+     std::optional<fs::path> m_keyfile;
+     std::string m_endpointType;
++    // [network]:quic-listen: incoming QUIC stream tunnels to accept at startup, as
++    // (remote-facing port -> local target address).  Empty = refuse all (the default).
++    std::vector<std::pair<uint16_t, SockAddr>> m_quicListen;
+     bool m_reachable = false;
+     std::optional<int> m_Hops;
+     std::optional<int> m_Paths;
+@@ -219,6 +222,10 @@
+     log::Type m_logType = log::Type::Print;
+     log::Level m_logLevel = log::Level::off;
+     std::string m_logFile;
++    // Set by the embedded C API when the application installed its own log sink
++    // (lokinet_set_logger): the router must then keep that sink instead of replacing it with a
++    // stdout/file sink (finding G9).  Not a config-file option.
++    bool m_keepSinks = false;
+ 
+     void
+     defineConfigOptions(ConfigDefinition& conf, const ConfigGenParameters& params);
+--- a/llarp/context.cpp
++++ b/llarp/context.cpp
+@@ -140,8 +140,11 @@
+     if (IsStopping())
+       return;
+ 
+-    loop->call([this]() { HandleSignal(SIGTERM); });
++    // Create the waiter *before* posting the shutdown: if the loop finished first, Run() would
++    // see no waiter and Wait() below would block forever (ThreadSanitizer, Phase 2.5).  The
++    // loop's call queue orders this write before Run()'s read.
+     closeWaiter = std::make_unique<std::promise<void>>();
++    loop->call([this]() { HandleSignal(SIGTERM); });
+   }
+ 
+   bool
+--- a/llarp/dns/message.cpp
++++ b/llarp/dns/message.cpp
+@@ -193,7 +193,8 @@
+         if (isV6)
+         {
+           rec.rr_type = qTypeAAAA;
+-          ip.ToV6(rec.rData);
++          const in6_addr addr = net::HUIntToIn6(ip);
++          rec.rData.assign(addr.s6_addr, addr.s6_addr + 16);
+         }
+         else
+         {
+--- a/llarp/endpoint_base.hpp
++++ b/llarp/endpoint_base.hpp
+@@ -14,7 +14,7 @@
+ #include <optional>
+ #include <unordered_set>
+ #include <set>
+-#include "oxenc/variant.h"
++#include <variant>
+ 
+ namespace llarp
+ {
+@@ -145,6 +145,12 @@
+ 
+     virtual void
+     MarkAddressOutbound(AddressVariant_t remote) = 0;
++
++    /// Drop the session behind a convo tag so the next send to that remote sets up a fresh one
++    /// (finding G29: a quic tunnel whose peer went silent must not redial over the dead session).
++    virtual void
++    ForgetConvoTag(service::ConvoTag)
++    {}
+   };
+ 
+ }  // namespace llarp
+--- a/llarp/ev/libuv.cpp
++++ b/llarp/ev/libuv.cpp
+@@ -218,7 +218,13 @@
+       llarp::LogInfo("stopping event loop");
+       m_Impl->walk([](auto&& handle) {
+         if constexpr (!std::is_pointer_v<std::remove_reference_t<decltype(handle)>>)
++        {
++          // Drop the listeners first: they own shared_ptrs (e.g. call_every's repeater owns its
++          // timer, whose handler owns the repeater) that would otherwise form cycles outliving
++          // the loop (LeakSanitizer, Phase 2.5).
++          handle.clear();
+           handle.close();
++        }
+       });
+       llarp::LogDebug("Closed all handles, stopping the loop");
+       m_Impl->stop();
+--- a/llarp/handlers/null.hpp
++++ b/llarp/handlers/null.hpp
+@@ -15,7 +15,7 @@
+     NullEndpoint(AbstractRouter* r, llarp::service::Context* parent)
+         : llarp::service::Endpoint{r, parent}
+         , m_PacketRouter{new vpn::EgresPacketRouter{[](auto from, auto pkt) {
+-          var::visit(
++          std::visit(
+               [&pkt](auto&& from) {
+                 LogError("unhandled traffic from: ", from, " of ", pkt.size(), " bytes");
+               },
+--- a/llarp/handlers/tun.cpp
++++ b/llarp/handlers/tun.cpp
+@@ -697,7 +697,7 @@
+           LookupNameAsync(lnsName, [msg, lnsName, reply](auto maybe) mutable {
+             if (maybe.has_value())
+             {
+-              var::visit([&](auto&& value) { msg.AddMXReply(value.ToString(), 1); }, *maybe);
++              std::visit([&](auto&& value) { msg.AddMXReply(value.ToString(), 1); }, *maybe);
+             }
+             else
+             {
+@@ -860,7 +860,7 @@
+         {
+           if (auto maybe = ObtainAddrForIP(*ip))
+           {
+-            var::visit([&msg](auto&& result) { msg.AddAReply(result.ToString()); }, *maybe);
++            std::visit([&msg](auto&& result) { msg.AddAReply(result.ToString()); }, *maybe);
+             reply(msg);
+             return true;
+           }
+@@ -1271,7 +1271,7 @@
+           [pkt, type, dst, to, this](auto maybe) {
+             if (not maybe)
+             {
+-              var::visit(
++              std::visit(
+                   [this](auto&& addr) {
+                     LogWarn(Name(), " failed to ensure path to ", addr, " no convo tag found");
+                   },
+@@ -1284,7 +1284,7 @@
+             }
+             else
+             {
+-              var::visit(
++              std::visit(
+                   [this](auto&& addr) {
+                     LogWarn(Name(), " failed to send to ", addr, ", SendToOrQueue failed");
+                   },
+@@ -1454,7 +1454,7 @@
+       AlignedBuffer<32> ident{};
+       bool snode = false;
+ 
+-      var::visit([&ident](auto&& val) { ident = val.data(); }, addr);
++      std::visit([&ident](auto&& val) { ident = val.data(); }, addr);
+ 
+       if (std::get_if<RouterID>(&addr))
+       {
+@@ -1483,7 +1483,7 @@
+           m_AddrToIP[ident] = nextIP;
+           m_IPToAddr[nextIP] = ident;
+           m_SNodes[ident] = snode;
+-          var::visit(
++          std::visit(
+               [&](auto&& remote) { llarp::LogInfo(Name(), " mapped ", remote, " to ", nextIP); },
+               addr);
+           MarkIPActive(nextIP);
+--- a/llarp/iwp/session.cpp
++++ b/llarp/iwp/session.cpp
+@@ -4,8 +4,10 @@
+ #include <llarp/messages/discard.hpp>
+ #include <llarp/util/meta/memfn.hpp>
+ #include <llarp/router/abstractrouter.hpp>
++#include <llarp/router/i_outbound_session_maker.hpp>
+ 
+ #include <queue>
++#include <chrono>
+ 
+ namespace llarp
+ {
+@@ -62,13 +64,25 @@
+       CryptoManager::instance()->shorthash(m_SessionKey, llarp_buffer_t(pk));
+     }
+ 
++    // android (G40): m_LastTX used to be wall-clock ms since the epoch (time_now_ms) while ShouldPing
++    // compared it with the loop clock (ms since an arbitrary point), so now - m_LastTX was hugely
++    // negative and the 5 s link keepalive never fired: idle links only lived as long as other
++    // traffic kept them up, and timed out after SessionAliveTimeout (25 s) otherwise.  Send_LL runs
++    // on the crypto workers, where the loop clock must not be read, so use steady_clock on both sides.
++    static llarp_time_t
++    SteadyNow()
++    {
++      return std::chrono::duration_cast<llarp_time_t>(
++          std::chrono::steady_clock::now().time_since_epoch());
++    }
++
+     void
+     Session::Send_LL(const byte_t* buf, size_t sz)
+     {
+       LogTrace("send ", sz, " to ", m_RemoteAddr);
+       const llarp_buffer_t pkt(buf, sz);
+       m_Parent->SendTo_LL(m_RemoteAddr, pkt);
+-      m_LastTX = time_now_ms();
++      m_LastTX = SteadyNow();
+       m_TXRate += sz;
+     }
+ 
+@@ -101,7 +115,12 @@
+       GotLIM = util::memFn(&Session::GotRenegLIM, this);
+       assert(shared_from_this().use_count() > 1);
+       SendOurLIM([self = shared_from_this()](ILinkSession::DeliveryStatus st) {
+-        if (st == ILinkSession::DeliveryStatus::eDeliverySuccess)
++        // android (G44): the relay may ACK our LIM and close the link in the same breath (it refuses
++        // a second link from our identity).  The CLOS can be handled before this completion runs;
++        // without the state check the closed link came back as Ready and counted as an
++        // established first hop for ~30 s with nothing on the other end.
++        if (st == ILinkSession::DeliveryStatus::eDeliverySuccess
++            and self->m_State != State::Closed)
+         {
+           self->m_State = State::Ready;
+           self->m_Parent->MapAddr(self->m_RemoteRC.pubkey, self.get());
+@@ -307,8 +326,7 @@
+     {
+       if (m_State == State::Ready)
+       {
+-        const auto now = m_Parent->Now();
+-        return now - m_LastTX > PingInterval;
++        return SteadyNow() - m_LastTX.load() > PingInterval;
+       }
+       return false;
+     }
+@@ -928,6 +946,14 @@
+     Session::HandleCLOS(Packet_t)
+     {
+       LogInfo("remote closed by ", m_RemoteAddr);
++      // android (G44): a relay that closes a link we dialled moments ago is refusing it; see
++      // OutboundSessionMaker::OnSessionRejected.
++      if (not m_Inbound and m_State != State::Closed
++          and m_Parent->Now() - m_CreatedAt < LinkLayerConnectTimeout * 2)
++      {
++        if (auto* router = m_Parent->Router())
++          router->outboundSessionMaker().OnSessionRejected(m_RemoteRC.pubkey);
++      }
+       Close();
+     }
+ 
+@@ -942,6 +968,11 @@
+     {
+       if (m_State == State::Ready)
+       {
++        LogDebug("keepalive to ", m_RemoteAddr);  // android (G40): shows that the keepalive fires
++        // android (G40): count the ping as sent now.  m_LastTX otherwise moves only when a crypto
++        // worker actually sends, and every Pump until then queued another ping (seen: bursts of
++        // 8-12 pings at once, every 5 s, on each quiet link).
++        m_LastTX = SteadyNow();
+         EncryptAndSend(CreatePacket(Command::ePING, 0));
+         return true;
+       }
+--- a/llarp/iwp/session.hpp
++++ b/llarp/iwp/session.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <atomic>
++
+ #include <llarp/link/session.hpp>
+ #include "linklayer.hpp"
+ #include "message_buffer.hpp"
+@@ -174,7 +176,9 @@
+       PubKey m_ExpectedIdent;
+       PubKey m_RemoteOnionKey;
+ 
+-      llarp_time_t m_LastTX = 0s;
++      // android (G40): monotonic (steady_clock) ms, written by the crypto worker in Send_LL and read
++      // on the loop in ShouldPing, hence atomic; see Session::SteadyNow.
++      std::atomic<llarp_time_t> m_LastTX{0s};
+       llarp_time_t m_LastRX = 0s;
+ 
+       // accumulate for periodic rate calculation
+--- a/llarp/link/server.cpp
++++ b/llarp/link/server.cpp
+@@ -8,7 +8,8 @@
+ #include <utility>
+ #include <unordered_set>
+ #include <llarp/router/abstractrouter.hpp>
+-#include <oxenc/variant.h>
++#include <llarp/router/i_outbound_session_maker.hpp>
++#include <variant>
+ 
+ static constexpr auto LINK_LAYER_TICK_INTERVAL = 100ms;
+ 
+@@ -155,6 +156,7 @@
+   ILinkLayer::Pump()
+   {
+     std::unordered_set<RouterID> closedSessions;
++    std::vector<RouterID> lostLinks;  // android (G44)
+     std::vector<std::shared_ptr<ILinkSession>> closedPending;
+     auto _now = Now();
+     {
+@@ -170,6 +172,8 @@
+         else
+         {
+           llarp::LogInfo("session to ", RouterID(itr->second->GetPubKey()), " timed out");
++          if (not itr->second->IsInbound() and itr->second->IsEstablished())
++            lostLinks.emplace_back(itr->second->GetPubKey());
+           itr->second->Close();
+           closedSessions.emplace(itr->first);
+           UnmapAddr(itr->second->GetRemoteEndpoint());
+@@ -208,6 +212,9 @@
+         }
+       }
+     }
++    // android (G44): outside the session locks; see OutboundSessionMaker::AvoidRelay
++    for (const auto& r : lostLinks)
++      m_Router->outboundSessionMaker().OnLinkTimedOut(r);
+     for (const auto& pending : closedPending)
+     {
+       if (pending->IsInbound())
+@@ -370,6 +377,12 @@
+           ++itr;
+       }
+     }
++
++    // Finding G26: Pump() is the only place timed-out sessions (pending and authed) are reaped,
++    // and it otherwise runs only when traffic calls Router::TriggerPump().  A client whose relay
++    // sessions had all died had no traffic left, so its dead dials stayed "pending" forever,
++    // counted toward min-connections, and it never dialled again.  Pump on the timer too.
++    Pump();
+   }
+ 
+   void
+--- a/llarp/lokinet_shared.cpp
++++ b/llarp/lokinet_shared.cpp
+@@ -1,4 +1,7 @@
+ #include <lokinet.h>
++#include <atomic>
++#include <fstream>
++#include <llarp/util/fs.hpp>
+ #include <llarp.hpp>
+ #include <llarp/config/config.hpp>
+ #include <llarp/crypto/crypto_libsodium.hpp>
+@@ -15,6 +18,8 @@
+ #include <oxenc/base32z.h>
+ 
+ #include <mutex>
++#include <future>
++#include <optional>
+ #include <memory>
+ #include <chrono>
+ #include <stdexcept>
+@@ -29,9 +34,15 @@
+   {
+     using llarp::Context::Context;
+ 
++    // Set by lokinet_set_data_dir(): keep the node database on disk (in <data-dir>/nodedb) so a
++    // later start doesn't bootstrap from scratch (finding G4).  Without it, in-memory as before.
++    bool persist_nodedb = false;
++
+     std::shared_ptr<llarp::NodeDB>
+     makeNodeDB() override
+     {
++      if (persist_nodedb)
++        return llarp::Context::makeNodeDB();
+       return std::make_shared<llarp::NodeDB>();
+     }
+   };
+@@ -168,7 +179,7 @@
+       }
+       lokinet_udp_flowinfo flow_addr{};
+       // set flow remote address
+-      std::string addrstr = var::visit([](auto&& from) { return from.ToString(); }, from);
++      std::string addrstr = std::visit([](auto&& from) { return from.ToString(); }, from);
+ 
+       std::copy_n(
+           addrstr.data(),
+@@ -302,6 +313,27 @@
+     return std::unique_lock{m_access};
+   }
+ 
++  /// Finding G31: router state (endpoints, introsets, paths) belongs to the lokinet loop thread.
++  /// Evaluate `f` there and return its result; nullopt if the loop doesn't answer in `timeout`
++  /// (stopped or wedged).  Runs `f` directly when already on the loop thread.
++  template <typename F>
++  auto
++  on_loop(F f, std::chrono::milliseconds timeout = 5000ms) -> std::optional<decltype(f())>
++  {
++    using R = decltype(f());
++    auto loop = impl->loop;
++    if (not loop)
++      return std::nullopt;
++    if (loop->inEventLoop())
++      return f();
++    auto p = std::make_shared<std::promise<R>>();
++    auto fut = p->get_future();
++    loop->call_soon([p, f = std::move(f)]() mutable { p->set_value(f()); });
++    if (fut.wait_for(timeout) != std::future_status::ready)
++      return std::nullopt;
++    return fut.get();
++  }
++
+   [[nodiscard]] auto
+   endpoint(std::string name = "default") const
+   {
+@@ -368,11 +400,14 @@
+   accept_port(const char* remote, uint16_t port, void* ptr)
+   {
+     (void)remote;
+-    if (port == *static_cast<uint16_t*>(ptr))
++    if (port == *static_cast<const uint16_t*>(ptr))
+     {
+       return 0;
+     }
+-    return -1;
++    // -2 = "not mine": let the next listener decide.  Returning -1 (explicit reject) made
++    // TunnelManager::allow_connection stop at the first listener, so only the first
++    // lokinet_inbound_stream port could ever be reached (finding G11).
++    return -2;
+   }
+ 
+   std::optional<lokinet_srv_record>
+@@ -450,6 +485,8 @@
+   }
+ 
+   static auto last_log_set = llarp::log::Level::info;
++  // True once the application installed its own log sink via lokinet_set_(syncing_)logger.
++  static std::atomic<bool> app_logger_installed{false};
+ 
+   int EXPORT
+   lokinet_log_level(const char* level)
+@@ -480,6 +517,100 @@
+     return strdup(addrStr.c_str());
+   }
+ 
++  void EXPORT
++  lokinet_network_changed(struct lokinet_context* ctx)
++  {
++    // Debounced: Android can report several changes in quick succession (wifi -> none -> mobile).
++    static std::atomic<int64_t> last_ms{0};
++    if (ctx == nullptr)
++      return;
++    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
++                            std::chrono::steady_clock::now().time_since_epoch())
++                            .count();
++    if (now - last_ms.exchange(now) < 2000)
++      return;
++    auto lock = ctx->acquire();
++    if (not ctx->impl->IsUp())
++      return;
++    // Router::Thaw() is upstream's own network-change routine (used by the daemon's route poker
++    // on a gateway change): it closes every outbound link session, which were bound to the old
++    // network, and thaws the endpoints so paths are rebuilt over new links (Phase 4 task 4.5).
++    ctx->impl->CallSafe([router = ctx->impl->router]() {
++      llarp::LogInfo("network changed: resetting link sessions and paths");
++      router->Thaw();
++    });
++  }
++
++  int EXPORT
++  lokinet_set_data_dir(const char* path, struct lokinet_context* ctx)
++  {
++    if (ctx == nullptr or path == nullptr or *path == 0)
++      return EINVAL;
++    auto lock = ctx->acquire();
++    if (ctx->impl->IsUp())
++      return EBUSY;
++    try
++    {
++      fs::path dir{path};
++      fs::create_directories(dir);
++      // must be writable: try creating and removing a file
++      auto probe = dir / ".lokinet-write-test";
++      {
++        std::ofstream f{probe.string()};
++        if (not f)
++          return EACCES;
++      }
++      fs::remove(probe);
++      ctx->config->router.m_dataDir = dir;
++      std::static_pointer_cast<Context>(ctx->impl)->persist_nodedb = true;
++      return 0;
++    }
++    catch (const std::exception& e)
++    {
++      llarp::LogError("lokinet_set_data_dir(", path, ") failed: ", e.what());
++      return EIO;
++    }
++  }
++
++  int EXPORT
++  lokinet_set_path_hops(int hops, struct lokinet_context* ctx)
++  {
++    if (ctx == nullptr or hops < 1 or hops > 8)
++      return EINVAL;
++    auto lock = ctx->acquire();
++    if (ctx->impl->IsUp())
++      return EBUSY;
++    // Same as [network]:hops: relays per path (default 4).  Fewer hops = lower latency but less
++    // anonymity; the server side has its own setting.
++    ctx->config->network.m_Hops = hops;
++    return 0;
++  }
++
++  int EXPORT
++  lokinet_set_router_connections(int min_conn, int max_conn, struct lokinet_context* ctx)
++  {
++    if (ctx == nullptr or min_conn < 4 or max_conn < 6 or max_conn < min_conn or max_conn > 64)
++      return EINVAL;
++    auto lock = ctx->acquire();
++    if (ctx->impl->IsUp())
++      return EBUSY;
++    ctx->config->router.m_minConnectedRouters = min_conn;
++    ctx->config->router.m_maxConnectedRouters = max_conn;
++    return 0;
++  }
++
++  int EXPORT
++  lokinet_set_keyfile(const char* path, struct lokinet_context* ctx)
++  {
++    if (ctx == nullptr or path == nullptr or *path == 0)
++      return EINVAL;
++    auto lock = ctx->acquire();
++    if (ctx->impl->IsUp())
++      return EBUSY;
++    ctx->config->network.m_keyfile = fs::path{path};
++    return 0;
++  }
++
+   int EXPORT
+   lokinet_add_bootstrap_rc(const char* data, size_t datalen, struct lokinet_context* ctx)
+   {
+@@ -538,15 +669,35 @@
+     if (not ctx)
+       return -1;
+     auto lock = ctx->acquire();
+-    ctx->config->router.m_netId = lokinet_get_netid();
++    // not lokinet_get_netid(): that returns a strdup'd copy for C callers, which leaked here
++    ctx->config->router.m_netId = llarp::NetID::DefaultValue().ToString();
+     ctx->config->logging.m_logLevel = last_log_set;
+-    ctx->runner = std::make_unique<std::thread>([ctx]() {
++    ctx->config->logging.m_keepSinks = app_logger_installed.load();
++    // Finding G31: the caller used to poll ctx->impl->IsUp() while this thread was still
++    // assigning ctx->impl->router in Setup() (a data race on the router pointer).  Instead the
++    // runner signals once the loop is actually running (call_soon only runs inside the loop,
++    // i.e. after router->Run()), or on failure.
++    struct StartWait
++    {
++      std::promise<bool> promise;
++      std::atomic_flag done = ATOMIC_FLAG_INIT;
++      void
++      set(bool ok)
++      {
++        if (not done.test_and_set())
++          promise.set_value(ok);
++      }
++    };
++    auto started = std::make_shared<StartWait>();
++    auto started_future = started->promise.get_future();
++    ctx->runner = std::make_unique<std::thread>([ctx, started]() {
+       llarp::util::SetThreadName("llarp-mainloop");
+       ctx->impl->Configure(ctx->config);
+       const llarp::RuntimeOptions opts{};
+       try
+       {
+         ctx->impl->Setup(opts);
++        ctx->impl->loop->call_soon([started] { started->set(true); });
+ #ifdef SIG_PIPE
+         signal(SIG_PIPE, SIGIGN);
+ #endif
+@@ -554,17 +705,12 @@
+       }
+       catch (std::exception& ex)
+       {
+-        std::cerr << ex.what() << std::endl;
++        llarp::LogError("lokinet context failed: ", ex.what());  // was std::cerr (finding G6)
+         ctx->impl->CloseAsync();
+       }
++      started->set(false);  // no-op if the loop already signalled; covers Run() failing early
+     });
+-    while (not ctx->impl->IsUp())
+-    {
+-      if (ctx->impl->IsStopping())
+-        return -1;
+-      std::this_thread::sleep_for(50ms);
+-    }
+-    return 0;
++    return started_future.get() and ctx->impl->IsUp() ? 0 : -1;
+   }
+ 
+   int EXPORT
+@@ -573,11 +719,16 @@
+     if (ctx == nullptr)
+       return -3;
+     auto lock = ctx->acquire();
+-    if (not ctx->impl->IsUp())
++    if (not ctx->impl->IsUp())  // router pointer is stable once start returned; IsRunning atomic
+       return -3;
+-    if (not ctx->impl->LooksAlive())
+-      return -2;
+-    return ctx->endpoint()->IsReady() ? 0 : -1;
++    // G31: LooksAlive and IsReady read loop-thread state (link sessions, the introset)
++    const auto r = ctx->on_loop([ctx]() -> int {
++      if (not ctx->impl->LooksAlive())
++        return -2;
++      auto ep = ctx->endpoint();
++      return ep and ep->IsReady() ? 0 : -1;
++    });
++    return r.value_or(-2);
+   }
+ 
+   int EXPORT
+@@ -585,20 +736,30 @@
+   {
+     if (ctx == nullptr)
+       return -1;
+-    auto lock = ctx->acquire();
+-    auto ep = ctx->endpoint();
+-    int iterations = ms / 10;
+-    if (iterations <= 0)
++    // Grab the endpoint under the context lock, then wait *without* holding it: the old code held
++    // the lock for the whole wait, blocking every other C API call (finding G7).  It also slept
++    // ms/10 milliseconds ms/10 times, i.e. ms^2/100 ms in total -- a 5 s wait took 250 s
++    // (finding G18).  Now: poll every 10 ms until an actual deadline of `ms` milliseconds.
++    decltype(ctx->endpoint()) ep;
+     {
+-      ms = 10;
+-      iterations = 1;
++      auto lock = ctx->acquire();
++      if (not ctx->impl->IsUp())
++        return -1;
++      ep = ctx->endpoint();
+     }
+-    while (not ep->IsReady() and iterations > 0)
++    if (not ep)
++      return -1;
++    // G31: IsReady() reads the introset, which the loop thread rewrites; ask the loop.
++    const auto ready = [ctx, ep] { return ctx->on_loop([ep] { return ep->IsReady(); }).value_or(false); };
++    const auto deadline =
++        std::chrono::steady_clock::now() + std::chrono::milliseconds{std::max(ms, 0)};
++    while (not ready())
+     {
+-      std::this_thread::sleep_for(std::chrono::milliseconds{ms / 10});
+-      iterations--;
++      if (std::chrono::steady_clock::now() >= deadline)
++        return -1;
++      std::this_thread::sleep_for(50ms);
+     }
+-    return ep->IsReady() ? 0 : -1;
++    return 0;
+   }
+ 
+   void EXPORT
+@@ -671,6 +832,21 @@
+         stream_error(result, EINVAL);
+         return;
+       }
++      // Tunnel listeners must never be reachable from other machines (fail closed): only allow
++      // binding to 127.0.0.0/8 or ::1.  (Phase 3 task 3.1.)
++      {
++        bool loopback = false;
++        if (localAddr.isIPv4())
++          loopback = (localAddr.asIPv4().h >> 24) == 127;
++        else
++          loopback = localAddr.asIPv6() == llarp::huint128_t{llarp::uint128_t{0, 1}};
++        if (not loopback)
++        {
++          llarp::LogWarn("refusing non-loopback local stream address ", localAddr);
++          stream_error(result, EINVAL);
++          return;
++        }
++      }
+       auto call = [&promise,
+                    ctx,
+                    result,
+@@ -703,7 +879,7 @@
+         }
+         catch (std::exception& ex)
+         {
+-          std::cout << ex.what() << std::endl;
++          llarp::LogWarn("outbound stream open failed: ", ex.what());  // was std::cout (finding G6)
+           stream_error(result, ECANCELED);
+         }
+         catch (int err)
+@@ -746,8 +922,10 @@
+   int EXPORT
+   lokinet_inbound_stream(uint16_t port, struct lokinet_context* ctx)
+   {
+-    /// FIXME: delete pointer later
+-    return lokinet_inbound_stream_filter(&accept_port, (void*)new std::uintptr_t{port}, ctx);
++    // The port lives as long as the listener; it is never removed, so this small allocation is
++    // intentionally kept for the context's lifetime.  (It used to be a std::uintptr_t read back
++    // through a uint16_t*, which only worked on little-endian machines.)
++    return lokinet_inbound_stream_filter(&accept_port, new uint16_t{port}, ctx);
+   }
+ 
+   int EXPORT
+@@ -1012,17 +1190,38 @@
+           }
+         }
+       }
+-      std::promise<bool> gotten;
+-      ctx->impl->router->loop()->call([addr = *maybe, ep, &gotten]() {
++      // Finding G27: EnsurePathTo can accept the request and then never call back (the hook stays
++      // parked in m_PendingServiceLookups when an existing outbound session never becomes ready,
++      // or when the introset lookup filter swallows a repeat lookup).  Blocking on the future
++      // without a deadline hung the caller forever, so wait a bounded time.  The state is shared
++      // and set at most once, so a late (or duplicate) callback is harmless.
++      struct EstablishWait
++      {
++        std::promise<bool> promise;
++        std::atomic_flag done = ATOMIC_FLAG_INIT;
++        void
++        set(bool ok)
++        {
++          if (not done.test_and_set())
++            promise.set_value(ok);
++        }
++      };
++      auto wait = std::make_shared<EstablishWait>();
++      auto future = wait->promise.get_future();
++      ctx->impl->router->loop()->call([addr = *maybe, ep, wait]() {
+         ep->MarkAddressOutbound(addr);
+         auto res = ep->EnsurePathTo(
+-            addr, [&gotten](auto result) { gotten.set_value(result.has_value()); }, 5s);
++            addr, [wait](auto result) { wait->set(result.has_value()); }, 5s);
+         if (not res)
+-        {
+-          gotten.set_value(false);
+-        }
++          wait->set(false);
+       });
+-      if (gotten.get_future().get())
++      constexpr auto EstablishDeadline = 30s;
++      if (future.wait_for(EstablishDeadline) != std::future_status::ready)
++      {
++        llarp::LogWarn("udp_establish to ", *maybe, ": no path result within 30s");
++        return ETIMEDOUT;
++      }
++      if (future.get())
+       {
+         void* flow_data{nullptr};
+         int flow_timeoutseconds{};
+@@ -1048,6 +1247,7 @@
+   {
+     llarp::log::clear_sinks();
+     llarp::log::add_sink(std::make_shared<llarp::logging::CallbackSink_mt>(func, sync, user));
++    app_logger_installed = true;
+   }
+ 
+   void EXPORT
+--- a/llarp/messages/relay_commit.cpp
++++ b/llarp/messages/relay_commit.cpp
+@@ -309,7 +309,6 @@
+       // put hop
+       self->context->PutTransitHop(self->hop);
+       // forward to next hop
+-      using std::placeholders::_1;
+       auto func = [self](auto status) {
+         OnForwardLRCMResult(
+             self->context->Router(),
+--- a/llarp/net/address_info.hpp
++++ b/llarp/net/address_info.hpp
+@@ -9,7 +9,7 @@
+ #include <string>
+ #include <vector>
+ 
+-#include <oxenc/variant.h>
++#include <variant>
+ 
+ /**
+  * address_info.hpp
+--- a/llarp/net/ip_range.hpp
++++ b/llarp/net/ip_range.hpp
+@@ -103,7 +103,7 @@
+     inline bool
+     Contains(const net::ipaddr_t& ip) const
+     {
+-      return var::visit([this](auto&& ip) { return Contains(ToHost(ip)); }, ip);
++      return std::visit([this](auto&& ip) { return Contains(ToHost(ip)); }, ip);
+     }
+ 
+     /// get the highest address on this range
+--- a/llarp/net/net.hpp
++++ b/llarp/net/net.hpp
+@@ -105,7 +105,7 @@
+       inline bool
+       IsLoopbackAddress(ipaddr_t ip) const
+       {
+-        return var::visit(
++        return std::visit(
+             [loopback6 = IPRange{huint128_t{uint128_t{0UL, 1UL}}, netmask_ipv6_bits(128)},
+              loopback4 = IPRange::FromIPv4(127, 0, 0, 0, 8)](auto&& ip) {
+               const auto h_ip = ToHost(ip);
+@@ -118,7 +118,7 @@
+       inline bool
+       IsWildcardAddress(ipaddr_t ip) const
+       {
+-        return var::visit([](auto&& ip) { return not ip.n; }, ip);
++        return std::visit([](auto&& ip) { return not ip.n; }, ip);
+       }
+ 
+       virtual std::optional<std::string>
+@@ -174,7 +174,7 @@
+       inline bool
+       IsBogonIP(const net::ipaddr_t& addr) const
+       {
+-        return IsBogonIP(var::visit(
++        return IsBogonIP(std::visit(
+             [](auto&& ip) {
+               if constexpr (std::is_same_v<net::ipv4addr_t, std::decay_t<decltype(ip)>>)
+                 return ExpandV4(ToHost(ip));
+--- a/llarp/net/net_int.hpp
++++ b/llarp/net/net_int.hpp
+@@ -18,7 +18,7 @@
+ #include <vector>
+ 
+ #include <llarp/util/formattable.hpp>
+-#include <oxenc/variant.h>
++#include <variant>
+ 
+ #include "uint128.hpp"
+ 
+--- a/llarp/net/sock_addr.hpp
++++ b/llarp/net/sock_addr.hpp
+@@ -12,7 +12,7 @@
+ #include <string_view>
+ #include <string>
+ #include "net_int.hpp"
+-#include <oxenc/variant.h>
++#include <variant>
+ #include <llarp/util/formattable.hpp>
+ 
+ namespace llarp
+--- a/llarp/nodedb.cpp
++++ b/llarp/nodedb.cpp
+@@ -22,7 +22,7 @@
+ {
+   static auto logcat = log::Cat("nodedb");
+ 
+-  NodeDB::Entry::Entry(RouterContact value) : rc(std::move(value)), insertedAt(llarp::time_now_ms())
++  NodeDB::Entry::Entry(RouterContact value) : rc(std::move(value)), insertedAt(llarp::time_awake_ms())
+   {}
+ 
+   static void
+@@ -76,7 +76,9 @@
+ 
+     if (now > m_NextFlushAt)
+     {
+-      m_NextFlushAt += FlushInterval;
++      // android (G38): was "+= FlushInterval", which after a suspend flushed everything once per missed
++      // interval, one flush per tick (since G36 the clock counts the suspend)
++      m_NextFlushAt = now + FlushInterval;
+       // make copy of all rcs
+       std::vector<RouterContact> copy;
+       for (const auto& item : m_Entries)
+--- a/llarp/path/path.cpp
++++ b/llarp/path/path.cpp
+@@ -749,7 +749,15 @@
+       MarkActive(now);
+       if (m_LastLatencyTestID)
+       {
+-        m_LatencySamples.emplace_back(now - m_LastLatencyTestTime);
++        // android (G41a): the router clock keeps counting through a suspend (G36), so a reply that
++        // was outstanding while the device slept measured the sleep, and that sample skewed the
++        // path's mean latency (path choice, RTT-based timeouts) for the next 8 samples.  A real
++        // round trip that long would have marked the path dead (alive_timeout); don't record it.
++        const auto sample = now - m_LastLatencyTestTime;
++        if (sample >= path::alive_timeout)
++          LogInfo(Name(), " ignoring latency sample of ", ToString(sample), " (outlived the path timeout)");
++        else
++          m_LatencySamples.emplace_back(sample);
+ 
+         while (m_LatencySamples.size() > MaxLatencySamples)
+           m_LatencySamples.pop_front();
+--- a/llarp/path/path_context.cpp
++++ b/llarp/path/path_context.cpp
+@@ -376,6 +376,8 @@
+         {
+           if (itr->second->Expired(now))
+           {
++            // android (G34): the owning path set normally does this, but it may be gone already
++            m_Router->outboundMessageHandler().RemovePath(itr->first);
+             itr = map.erase(itr);
+           }
+           else
+--- a/llarp/path/pathbuilder.cpp
++++ b/llarp/path/pathbuilder.cpp
+@@ -447,7 +447,13 @@
+       auto path = std::make_shared<path::Path>(hops, GetWeak(), roles, std::move(path_shortName));
+       LogInfo(Name(), " build ", path->ShortName(), ": ", path->HopsString());
+ 
+-      path->SetBuildResultHook([self](Path_ptr p) { self->HandlePathBuilt(p); });
++      // android (G34): weak, or a path that never finishes building keeps its path set alive (the set
++      // owns the path, and the hook is only cleared once the path is built), leaking both when the
++      // set is dropped meanwhile (e.g. an outbound session that was retired).
++      path->SetBuildResultHook([weak = GetWeak()](Path_ptr p) {
++        if (auto self = weak.lock())
++          self->HandlePathBuilt(p);
++      });
+       ctx->AsyncGenerateKeys(
+           path,
+           m_router->loop(),
+@@ -501,6 +507,29 @@
+                   LogInfo("refreshed rc for ", router);
+                   r->nodedb()->PutIfNewer(*rc);
+                 }
++                else if (result == RCRequestResult::RouterNotFound)
++                {
++                  // Finding G24: RouterNotFound also means "the lookup could not be sent / got no
++                  // answer", which is what happens when *our* connectivity is poor.  Removing every
++                  // hop of every timed-out build on that basis drained the nodedb and closed the
++                  // live first-hop sessions until no path could ever be built again.  Keep the
++                  // router in the nodedb (a router that really left ages out with its RC), but
++                  // once the profiler rates it bad for paths, close our session to it: otherwise
++                  // a session that only ever times out still counts toward min-connections and
++                  // no replacement first hop is dialled (seen on a warm start: 4 such sessions,
++                  // 0 of 1801 builds succeeded).
++                  if (r->routerProfiling().IsBadForPath(router))
++                  {
++                    LogInfo(
++                        "closing session to ",
++                        router,
++                        " after repeated path build timeouts (kept in nodedb)");
++                    r->linkManager().DeregisterPeer(router);
++                  }
++                  else
++                    LogInfo(
++                        "keeping ", router, " after path build timeout: RC lookup inconclusive");
++                }
+                 else
+                 {
+                   // remove all connections to this router as it's probably not registered anymore
+--- a/llarp/quic/client.cpp
++++ b/llarp/quic/client.cpp
+@@ -3,7 +3,7 @@
+ #include <llarp/util/logging/buffer.hpp>
+ #include <llarp/util/logging.hpp>
+ 
+-#include <oxenc/variant.h>
++#include <variant>
+ #include <llarp/service/address.hpp>
+ #include <llarp/service/endpoint.hpp>
+ #include <llarp/ev/libuv.hpp>
+@@ -52,7 +52,7 @@
+       return nullptr;
+     if (auto* wptr = std::get_if<alias_conn_ptr>(&it->second))
+       return wptr->lock();
+-    return var::get<primary_conn_ptr>(it->second);
++    return std::get<primary_conn_ptr>(it->second);
+   }
+ 
+   size_t
+--- a/llarp/quic/connection.cpp
++++ b/llarp/quic/connection.cpp
+@@ -7,6 +7,10 @@
+ 
+ #include <cassert>
+ #include <charconv>
++#include <array>
++#include <cstdarg>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <iostream>
+ 
+@@ -215,6 +219,7 @@
+         void* stream_user_data)
+     {
+       LogTrace("######################", __func__);
++      static_cast<Connection*>(user_data)->last_progress = std::chrono::steady_clock::now();
+       return static_cast<Connection*>(user_data)->stream_receive(
+           {stream_id},
+           {reinterpret_cast<const std::byte*>(data), datalen},
+@@ -230,6 +235,7 @@
+         void* user_data,
+         void* stream_user_data)
+     {
++      static_cast<Connection*>(user_data)->last_progress = std::chrono::steady_clock::now();
+       LogTrace("######################", __func__);
+       LogTrace("Ack [", offset, ",", offset + datalen, ")");
+       return static_cast<Connection*>(user_data)->stream_ack({stream_id}, datalen);
+@@ -326,9 +332,103 @@
+       // This is a no-op since we don't encrypt anything in the first place
+       return 0;
+     }
++
++    // ngtcp2 requires these three callbacks (it asserts on them in debug builds, so every debug
++    // build aborted on its first tunnel connection; finding G19).  With null crypto there is no
++    // AEAD/cipher context to free.  get_path_challenge_data was missing as well, which in a release
++    // build is a null function pointer call whenever ngtcp2 validates a path.
++    void
++    delete_crypto_aead_ctx(ngtcp2_conn*, ngtcp2_crypto_aead_ctx*, void*)
++    {}
++    void
++    delete_crypto_cipher_ctx(ngtcp2_conn*, ngtcp2_crypto_cipher_ctx*, void*)
++    {}
++    int
++    get_path_challenge_data(ngtcp2_conn*, uint8_t* data, void*)
++    {
++      randombytes_buf(data, NGTCP2_PATH_CHALLENGE_DATALEN);
++      return 0;
++    }
+ #pragma GCC diagnostic pop
+   }  // namespace
+ 
++  // Diagnostics (G15): LOKINET_NGTCP2_LOG selects ngtcp2's own frame/packet log in any build type.
++  //   1    : every line to stderr (slow: changes timing)
++  //   ring : the last ring_lines lines kept in memory, dumped to stderr by ngtcp2_log_dump()
++  //          (called when a packet is rejected), so normal traffic does no I/O.
++  // Off unless the variable is set.
++  namespace
++  {
++    enum class ngtcp2_log_mode
++    {
++      off,
++      stderr_all,
++      ring
++    };
++
++    ngtcp2_log_mode
++    ngtcp2_log_mode_from_env()
++    {
++      static const ngtcp2_log_mode mode = [] {
++        const char* v = std::getenv("LOKINET_NGTCP2_LOG");
++        if (!v || !*v || std::string_view{v} == "0")
++          return ngtcp2_log_mode::off;
++        if (std::string_view{v} == "ring")
++          return ngtcp2_log_mode::ring;
++        return ngtcp2_log_mode::stderr_all;
++      }();
++      return mode;
++    }
++
++    constexpr size_t ring_lines = 2000;
++    constexpr size_t ring_line_len = 240;
++    // Only touched from the QUIC event loop thread.
++    std::array<std::array<char, ring_line_len>, ring_lines> ring_buf{};
++    size_t ring_next = 0;
++    size_t ring_count = 0;
++  }  // namespace
++
++  extern "C" void
++  ngtcp_stderr_logger([[maybe_unused]] void* user_data, const char* fmt, ...)
++  {
++    va_list ap;
++    va_start(ap, fmt);
++    std::vfprintf(stderr, fmt, ap);
++    va_end(ap);
++    std::fputc('\n', stderr);
++  }
++
++  extern "C" void
++  ngtcp_ring_logger([[maybe_unused]] void* user_data, const char* fmt, ...)
++  {
++    va_list ap;
++    va_start(ap, fmt);
++    std::vsnprintf(ring_buf[ring_next].data(), ring_line_len, fmt, ap);
++    va_end(ap);
++    ring_next = (ring_next + 1) % ring_lines;
++    if (ring_count < ring_lines)
++      ++ring_count;
++  }
++
++  void
++  ngtcp2_log_dump(std::string_view reason)
++  {
++    if (ngtcp2_log_mode_from_env() != ngtcp2_log_mode::ring || ring_count == 0)
++      return;
++    std::fprintf(
++        stderr,
++        "==== ngtcp2 ring dump (%zu lines): %.*s ====\n",
++        ring_count,
++        (int)reason.size(),
++        reason.data());
++    size_t i = (ring_next + ring_lines - ring_count) % ring_lines;
++    for (size_t n = 0; n < ring_count; n++, i = (i + 1) % ring_lines)
++      std::fprintf(stderr, "%s\n", ring_buf[i].data());
++    std::fprintf(stderr, "==== end ngtcp2 ring dump ====\n");
++    std::fflush(stderr);
++    ring_count = 0;
++  }
++
+ #ifndef NDEBUG
+   extern "C" inline void
+   ngtcp_trace_logger([[maybe_unused]] void* user_data, const char* fmt, ...)
+@@ -393,11 +493,18 @@
+     cb.get_new_connection_id = get_new_connection_id;
+     cb.remove_connection_id = remove_connection_id;
+     cb.update_key = update_key;
++    cb.delete_crypto_aead_ctx = delete_crypto_aead_ctx;
++    cb.delete_crypto_cipher_ctx = delete_crypto_cipher_ctx;
++    cb.get_path_challenge_data = get_path_challenge_data;
+ 
+     ngtcp2_settings_default(&settings);
+ #ifndef NDEBUG
+     settings.log_printf = ngtcp_trace_logger;
+ #endif
++    if (auto mode = ngtcp2_log_mode_from_env(); mode == ngtcp2_log_mode::stderr_all)
++      settings.log_printf = ngtcp_stderr_logger;
++    else if (mode == ngtcp2_log_mode::ring)
++      settings.log_printf = ngtcp_ring_logger;
+ 
+     settings.initial_ts = get_timestamp();
+     // FIXME: IPv6
+@@ -498,6 +605,7 @@
+ 
+     cb.client_initial = client_initial;
+     cb.recv_retry = recv_retry;
++    tparams.max_idle_timeout = std::chrono::nanoseconds(CLIENT_IDLE_TIMEOUT).count();
+     // cb.extend_max_local_streams_bidi = extend_max_local_streams_bidi;
+     // cb.recv_new_token = recv_new_token;
+ 
+@@ -517,6 +625,8 @@
+         rv != 0)
+       throw std::runtime_error{"Failed to initialize client connection: "s + ngtcp2_strerror(rv)};
+     conn.reset(connptr);
++    ngtcp2_conn_set_keep_alive_timeout(
++        connptr, std::chrono::nanoseconds(CLIENT_KEEPALIVE).count());
+ 
+     LogDebug("Created new client conn ", scid);
+   }
+@@ -533,6 +643,43 @@
+   }
+ 
+   void
++  Connection::close_peer_silent()
++  {
++    idle_expired = true;
++    probe_failed = true;
++    endpoint.close_connection(*this, NGTCP2_NO_ERROR, false, "peer silent"sv);
++  }
++
++  void
++  Connection::notify_lost()
++  {
++    // Finding G29: a lost connection used to just go quiet.  Its streams' TCP sockets (and, in a
++    // client tunnel, the TCP connections still waiting for a stream) stayed open until the
++    // application timed out.  Tell every stream, then the owner.
++    if (lost_notified)
++      return;
++    lost_notified = true;
++    auto snapshot = streams;  // callbacks may touch the map
++    for (auto& [id, stream] : snapshot)
++    {
++      if (!stream)
++        continue;
++      stream->is_closing = stream->is_shutdown = true;
++      stream->data_callback = {};
++      if (auto cb = std::move(stream->close_callback))
++      {
++        stream->close_callback = nullptr;
++        cb(*stream, STREAM_ERROR_CONNECTION_LOST);
++      }
++    }
++    if (auto cb = std::move(on_closed))
++    {
++      on_closed = nullptr;
++      cb(*this);
++    }
++  }
++
++  void
+   Connection::io_ready()
+   {
+     io_trigger->send();
+@@ -635,11 +782,28 @@
+ #endif
+ 
+         uint32_t extra_flags = 0;
+-        if (stream.is_closing && !stream.sent_fin)
++        // Ask ngtcp2 to send FIN with the remaining data, but only mark it sent once ngtcp2 has
++        // actually taken all of that data.  This used to set sent_fin *before* the write: when the
++        // write produced nothing (congestion window full, typical right after a bulk transfer)
++        // the FIN was never sent and never retried, so the peer never saw EOF (finding G21).
++        const bool want_fin = stream.is_closing && !stream.sent_fin;
++        size_t pending_total = 0;
++        for (const auto& b : bufs)
++          pending_total += b.size();
++        if (pending_total == 0 && !want_fin && !stream.is_new)
++        {
++          // android (G46, "idle stream storm"): nothing to say on this stream.  Writing it anyway
++          // makes ngtcp2 emit a zero-length STREAM frame, which is ack-eliciting; every received
++          // packet runs this flush, so two ends with an idle stream open answered each other's
++          // empty frame for ever (~1000 packets/s, 100-650 kB/s each way, through every hop).
++          // ACKs and other control frames still go out through the stream-less write below.
++          it = strs.erase(it);
++          continue;
++        }
++        if (want_fin)
+         {
+           LogDebug("Sending FIN");
+           extra_flags |= NGTCP2_WRITE_STREAM_FLAG_FIN;
+-          stream.sent_fin = true;
+         }
+         else if (stream.is_new)
+         {
+@@ -657,6 +821,8 @@
+           {
+             LogTrace("consumed ", consumed, " bytes from stream ", stream.id());
+             stream.wrote(consumed);
++            if (want_fin && static_cast<size_t>(consumed) == pending_total)
++              stream.sent_fin = true;
+           }
+ 
+           LogTrace("Sending stream data packet");
+@@ -680,6 +846,8 @@
+             LogTrace(
+                 "consumed ", consumed, " bytes from stream ", stream.id(), " and have space left");
+             stream.wrote(consumed);
++            if (want_fin && consumed >= 0 && static_cast<size_t>(consumed) == pending_total)
++              stream.sent_fin = true;
+             if (stream.unsent() > 0)
+             {
+               // We have more to send on this stream, so keep us in the queue
+@@ -748,10 +916,13 @@
+     }
+ 
+     auto expiry = std::chrono::nanoseconds{static_cast<std::chrono::nanoseconds::rep>(exp)};
++    // android (G48): round up.  duration_cast truncated a sub-millisecond wait to 0 ms, so the timer
++    // fired on the next loop turn (~10 us later), before the expiry; ngtcp2 had nothing to do yet,
++    // the timer was set to 0 ms again, and the loop spun dozens of times per expiry until it really
++    // passed (seen idle: ~50 spins at a time, ~4 times a second; under traffic, constantly).
+     auto expires_in = std::max(
+         0ms,
+-        std::chrono::duration_cast<std::chrono::milliseconds>(
+-            expiry - get_time().time_since_epoch()));
++        std::chrono::ceil<std::chrono::milliseconds>(expiry - get_time().time_since_epoch()));
+     LogDebug("Next retransmit in ", expires_in.count(), "ms");
+     retransmit_timer->stop();
+     retransmit_timer->start(expires_in, 0ms);
+@@ -827,14 +998,30 @@
+     }
+     if (fin)
+     {
+-      LogTrace("Stream ", str->id(), " closed by remote");
+-      // Don't cleanup here; stream_closed is going to be called right away to deal with that
++      LogTrace("Stream ", str->id(), " finished by remote");
++      // The remote half-closed: tell the user so it can propagate the EOF (e.g. shut down the
++      // write side of a tunnelled TCP socket).  Full cleanup happens in stream_closed, which
++      // ngtcp2 calls only once *both* directions are finished.
++      if (str->fin_callback)
++      {
++        try
++        {
++          str->fin_callback(*str);
++        }
++        catch (const std::exception& e)
++        {
++          LogWarn("Stream ", str->id(), " fin callback raised exception: ", e.what());
++        }
++      }
+     }
+     else
+     {
+       ngtcp2_conn_extend_max_stream_offset(*this, id.id, data.size());
+-      ngtcp2_conn_extend_max_offset(*this, data.size());
+     }
++    // Always give back the connection-level credit for consumed data.  It used to be returned
++    // only for non-final chunks, so the final chunk of every stream was lost from the 1 MiB
++    // connection window; a tunnel carrying many short streams eventually stalled (finding G13).
++    ngtcp2_conn_extend_max_offset(*this, data.size());
+     return 0;
+   }
+ 
+@@ -847,15 +1034,19 @@
+     if (it == streams.end())
+       return;
+     auto& stream = *it->second;
+-    const bool was_closing = stream.is_closing;
+     stream.is_closing = stream.is_shutdown = true;
+-    if (!was_closing && stream.close_callback)
++    // Always notify on full close, even if we started the close ourselves (sent our FIN first):
++    // previously the callback was skipped when `is_closing` was already set, so a tunnel whose
++    // local side finished first never tore down its TCP socket (finding G1).  The callback is
++    // cleared before invoking so it can't run twice.
++    if (auto cb = std::move(stream.close_callback))
+     {
++      stream.close_callback = nullptr;
+       LogDebug("Invoke stream close callback");
+       std::optional<uint64_t> code;
+       if (app_code != 0)
+         code = app_code;
+-      stream.close_callback(stream, code);
++      cb(stream, code);
+     }
+ 
+     LogDebug("Erasing stream ", id, " from ", (void*)it->second.get());
+--- a/llarp/quic/connection.hpp
++++ b/llarp/quic/connection.hpp
+@@ -23,6 +23,9 @@
+ 
+ namespace llarp::quic
+ {
++  // Stream error code passed to close callbacks when the whole connection is lost (finding G29).
++  inline constexpr uint64_t STREAM_ERROR_CONNECTION_LOST{0x547190A};
++
+   // We send and verify this in the initial connection and handshake; this is designed to allow
+   // future changes (by either breaking or handling backwards compat).
+   constexpr const std::array<uint8_t, 8> handshake_magic_bytes{
+@@ -100,6 +103,10 @@
+ }  // namespace std
+ namespace llarp::quic
+ {
++  /// LOKINET_NGTCP2_LOG=ring diagnostics: writes the buffered ngtcp2 log to stderr (no-op otherwise).
++  void
++  ngtcp2_log_dump(std::string_view reason);
++
+   /// Returns the current (monotonic) time as a time_point
+   inline auto
+   get_time()
+@@ -287,6 +294,31 @@
+     // least 1 when this callback is invoked).
+     std::function<void(Connection&)> on_stream_available;
+ 
++    // Invoked once when the connection becomes unusable (we started closing it, e.g. on a handshake
++    // timeout, or it is draining after a remote close or idle timeout).  Every open stream's close
++    // callback has already been invoked with STREAM_ERROR_CONNECTION_LOST by then.  The connection
++    // may still be destroyed later, so a handler that wants to drop it must defer that.
++    std::function<void(Connection&)> on_closed;
++
++    // Fires the above exactly once (called by Endpoint).
++    void
++    notify_lost();
++    bool lost_notified = false;
++    // Set when the connection is dropped because the peer went silent (idle timeout).
++    bool idle_expired = false;
++    // When the peer last made stream progress: sent us stream data, or acknowledged ours.  Used by
++    // the tunnel's liveness probe.
++    std::chrono::steady_clock::time_point last_progress = std::chrono::steady_clock::now();
++    // When we last read any valid packet from the peer.
++    std::chrono::steady_clock::time_point last_rx = last_progress;
++    // Set when a liveness probe found the peer silent (implies idle_expired); the tunnel then
++    // redials straight away, since someone is actively using it.
++    bool probe_failed = false;
++
++    // Liveness probe failed: mark idle_expired + probe_failed and close the connection.
++    void
++    close_peer_silent();
++
+     // Returns the number of available streams that can currently be opened on the connection
+     int
+     get_streams_available();
+--- a/llarp/quic/endpoint.cpp
++++ b/llarp/quic/endpoint.cpp
+@@ -12,7 +12,7 @@
+ #include <variant>
+ 
+ #include <uvw/timer.h>
+-#include <oxenc/variant.h>
++#include <variant>
+ 
+ extern "C"
+ {
+@@ -51,9 +51,13 @@
+   void
+   Endpoint::receive_packet(const SockAddr& src, uint8_t ecn, bstring_view data)
+   {
+-    // ngtcp2 wants a local address but we don't necessarily have something so just set it to
+-    // IPv4 or IPv6 "unspecified" address (0.0.0.0 or ::)
+-    SockAddr local = src.isIPv6() ? SockAddr{in6addr_any} : SockAddr{nuint32_t{INADDR_ANY}};
++    // ngtcp2 wants a local address.  It must match the local address of the connection's path,
++    // otherwise ngtcp2 silently discards the packet.  A tunnel Client's connection path uses
++    // [::]:<pseudo-port> (Client sets local_addr's port), while the Server uses [::]:0, so use
++    // this endpoint's own local_addr.  Previously this was always [::]:0, which only matched
++    // client pseudo-port 0: every client tunnel after the first never completed its handshake
++    // (finding G3).
++    Address local = src.isIPv6() ? local_addr : Address{SockAddr{nuint32_t{INADDR_ANY}}};
+ 
+     Packet pkt{Path{local, src}, data, ngtcp2_pkt_info{.ecn = ecn}};
+ 
+@@ -108,8 +112,9 @@
+         u8data(p.data),
+         p.data.size(),
+         NGTCP2_MAX_CIDLEN);
+-    if (rv == 1)
+-    {  // 1 means Version Negotiation should be sent and otherwise the packet should be ignored
++    if (rv == NGTCP2_ERR_VERSION_NEGOTIATION)
++    {  // Version Negotiation should be sent and otherwise the packet should be ignored (G33: ngtcp2
++       // 0.1 reports this as NGTCP2_ERR_VERSION_NEGOTIATION, not 1)
+       send_version_negotiation(vi, p.path.remote);
+       return std::nullopt;
+     }
+@@ -149,6 +154,9 @@
+     {
+       LogWarn("Read packet failed! ", ngtcp2_strerror(result.error_code));
+     }
++    else
++      conn.last_rx = std::chrono::steady_clock::now();
++
+ 
+     // FIXME - reset idle timer?
+     LogTrace("Done with incoming packet");
+@@ -164,7 +172,10 @@
+     if (rv == 0)
+       conn.io_ready();
+     else
++    {
+       LogWarn("read pkt error: ", ngtcp2_strerror(rv));
++      ngtcp2_log_dump(ngtcp2_strerror(rv));
++    }
+ 
+     if (rv == NGTCP2_ERR_DRAINING)
+       start_draining(conn);
+@@ -262,6 +273,7 @@
+       conn.closing = true;
+ 
+       conn.path = path;
++      conn.notify_lost();
+     }
+     assert(conn.closing && !conn.conn_buffer.empty());
+ 
+@@ -287,6 +299,7 @@
+       return;
+     LogDebug("Putting ", conn.base_cid, " into draining mode");
+     conn.draining = true;
++    conn.notify_lost();
+     // Recommended draining time is 3*Probe Timeout
+     draining.emplace(conn.base_cid, get_time() + ngtcp2_conn_get_pto(conn) * 3 * 1ns);
+   }
+@@ -321,6 +334,7 @@
+         auto exp = ngtcp2_conn_get_idle_expiry(conn);
+         if (exp >= now_ts || conn.draining)
+           continue;
++        conn.idle_expired = true;
+         start_draining(conn);
+       }
+     }
+@@ -333,7 +347,7 @@
+     {
+       if (auto* wptr = std::get_if<alias_conn_ptr>(&it->second))
+         return {wptr->lock(), true};
+-      return {var::get<primary_conn_ptr>(it->second), false};
++      return {std::get<primary_conn_ptr>(it->second), false};
+     }
+     return {nullptr, false};
+   }
+--- a/llarp/quic/endpoint.hpp
++++ b/llarp/quic/endpoint.hpp
+@@ -28,6 +28,12 @@
+   using namespace std::literals;
+ 
+   inline constexpr auto IDLE_TIMEOUT = 5min;
++  // Finding G29: client connections advertise a short idle timeout (the effective one is the
++  // lower of both ends') so a dead server -- restarted, or its session gone -- is noticed within
++  // ~30 s instead of 5 min, and keep themselves alive with a ping every 10 s so a healthy idle
++  // tunnel stays warm.  Servers keep IDLE_TIMEOUT so stock clients without keep-alive still work.
++  inline constexpr auto CLIENT_IDLE_TIMEOUT = 30s;
++  inline constexpr auto CLIENT_KEEPALIVE = 10s;
+ 
+   inline constexpr std::byte CLIENT_TO_SERVER{1};
+   inline constexpr std::byte SERVER_TO_CLIENT{2};
+--- a/llarp/quic/server.cpp
++++ b/llarp/quic/server.cpp
+@@ -2,7 +2,7 @@
+ #include <llarp/util/logging.hpp>
+ #include <llarp/util/logging/buffer.hpp>
+ 
+-#include <oxenc/variant.h>
++#include <variant>
+ #include <uvw/loop.h>
+ 
+ #include <stdexcept>
+@@ -20,14 +20,11 @@
+     ngtcp2_pkt_hd hd;
+     auto rv = ngtcp2_accept(&hd, u8data(p.data), p.data.size());
+ 
+-    if (rv == -1)
+-    {  // Invalid packet
+-      LogWarn("Invalid packet received, length=", p.data.size());
+-      LogTrace("packet body: ", buffer_printer{p.data});
+-      return nullptr;
+-    }
+-
+-    if (rv == 1)
++    // android (G33): ngtcp2 0.1 returns NGTCP2_ERR_* codes here, not the -1 / 1 of older releases.
++    // Checking only -1 / 1 let every non-Initial packet (e.g. a 1-RTT packet from a client whose
++    // connection we already dropped) through with `hd` unset, and the Connection constructed from
++    // that garbage crashed the daemon.
++    if (rv == NGTCP2_ERR_VERSION_NEGOTIATION)
+     {  // Invalid/unexpected version, send a version negotiation
+       LogDebug("Invalid/unsupported version; sending version negotiation");
+       send_version_negotiation(
+@@ -36,6 +33,16 @@
+       return nullptr;
+     }
+ 
++    if (rv != 0)
++    {  // not an acceptable Initial (short header, 0-RTT, too small, malformed): drop it
++      LogDebug(
++          "Dropping packet with no connection (not an acceptable Initial: ",
++          ngtcp2_strerror(rv),
++          "), length=",
++          p.data.size());
++      return nullptr;
++    }
++
+     if (hd.type == NGTCP2_PKT_0RTT)
+     {
+       LogWarn("Received 0-RTT packet, which shouldn't happen in our implementation; dropping");
+@@ -55,6 +62,11 @@
+       {
+         auto connptr = std::make_shared<Connection>(*this, it->first, hd, p.path);
+         it->second = connptr;
++        // Also route the client's original destination CID to this connection: a retransmitted
++        // Initial still carries it, and without this alias every retransmit was accepted as a
++        // brand-new duplicate connection (finding G16).
++        if (hd.dcid.datalen > 0 && hd.dcid.datalen <= ConnectionID::max_size())
++          conns.emplace(ConnectionID{hd.dcid.data, hd.dcid.datalen}, connptr->weak_from_this());
+         return connptr;
+       }
+     }
+--- a/llarp/quic/stream.cpp
++++ b/llarp/quic/stream.cpp
+@@ -62,6 +62,8 @@
+       , buffer{buffer_size}
+       , avail_trigger{conn.endpoint.get_loop()->resource<uvw::AsyncHandle>()}
+   {
++    conn_weak = conn.weak_from_this();
++    conn_tracked = !conn_weak.expired();
+     avail_trigger->on<uvw::AsyncEvent>([this](auto&, auto&) { handle_unblocked(); });
+   }
+ 
+@@ -77,10 +79,15 @@
+       avail_trigger->close();
+       avail_trigger.reset();
+     }
+-    bool was_closing = is_closing;
+     is_closing = is_shutdown = true;
+-    if (!was_closing && close_callback)
+-      close_callback(*this, STREAM_ERROR_CONNECTION_EXPIRED);
++    // Fallback for streams destroyed without a full close (e.g. the connection died): notify the
++    // user unless Connection::stream_closed already did (it clears the callback).  Previously this
++    // was skipped whenever we had started closing ourselves, leaking the tunnelled TCP socket.
++    if (auto cb = std::move(close_callback))
++    {
++      close_callback = nullptr;
++      cb(*this, STREAM_ERROR_CONNECTION_EXPIRED);
++    }
+   }
+ 
+   void
+@@ -144,7 +151,8 @@
+     }
+     size += data.size();
+     LogTrace("New stream buffer: ", size, "/", buffer.size(), " bytes beginning at ", start);
+-    conn.io_ready();
++    if (!conn_gone())
++      conn.io_ready();
+     return true;
+   }
+   size_t
+@@ -163,7 +171,8 @@
+     assert(this->buffer.empty());
+     user_buffers.emplace_back(buffer, length);
+     size += length;
+-    conn.io_ready();
++    if (!conn_gone())
++      conn.io_ready();
+   }
+ 
+   void
+@@ -285,13 +294,15 @@
+       else
+         assert(available() == 0);
+     }
+-    conn.io_ready();
++    if (!conn_gone())
++      conn.io_ready();
+   }
+ 
+   void
+   Stream::io_ready()
+   {
+-    conn.io_ready();
++    if (!conn_gone())
++      conn.io_ready();
+   }
+ 
+   void
+@@ -326,7 +337,8 @@
+     else if (error_code)
+     {
+       is_closing = is_shutdown = true;
+-      ngtcp2_conn_shutdown_stream(conn, stream_id.id, *error_code);
++      if (!conn_gone())
++        ngtcp2_conn_shutdown_stream(conn, stream_id.id, *error_code);
+     }
+     else if (is_closing)
+       LogDebug("Stream is already closing");
+@@ -336,7 +348,8 @@
+     if (is_shutdown)
+       data_callback = {};
+ 
+-    conn.io_ready();
++    if (!conn_gone())
++      conn.io_ready();
+   }
+ 
+   void
+--- a/llarp/quic/stream.hpp
++++ b/llarp/quic/stream.hpp
+@@ -7,7 +7,7 @@
+ #include <functional>
+ #include <string_view>
+ #include <type_traits>
+-#include <oxenc/variant.h>
++#include <variant>
+ #include <vector>
+ #include <optional>
+ #include <uvw/async.h>
+@@ -220,8 +220,15 @@
+     // Callback to invoke when the connection has closed.  If the close was an abrupt stream close
+     // initiated by the remote then `error_code` will be set to whatever code the remote side
+     // provided; for graceful closing or locally initiated closing the error code will be null.
++    // Invoked at most once, when the stream is fully closed (both directions finished, or reset).
+     close_callback_t close_callback;
+ 
++    // Callback invoked when the remote has finished sending (FIN received), after the final
++    // data_callback.  The stream stays open in our direction: we may keep sending until we call
++    // close().  This is what lets a tunnel pass a TCP half-close through (findings G1/G2).
++    using fin_callback_t = std::function<void(Stream&)>;
++    fin_callback_t fin_callback;
++
+     // Queues a callback to be invoked when space becomes available for writing in the buffer.  The
+     // callback should true if it completed, false if it still needs more buffer space.  If multiple
+     // callbacks are queued they are invoked in order, space permitting.  The stored std::function
+@@ -264,8 +271,8 @@
+     {
+       return std::static_pointer_cast<T>(
+           std::holds_alternative<std::shared_ptr<void>>(user_data)
+-              ? var::get<std::shared_ptr<void>>(user_data)
+-              : var::get<std::weak_ptr<void>>(user_data).lock());
++              ? std::get<std::shared_ptr<void>>(user_data)
++              : std::get<std::weak_ptr<void>>(user_data).lock());
+     }
+ 
+     // Returns a reference to the connection that owns this stream
+@@ -298,6 +305,18 @@
+ 
+     Connection& conn;
+ 
++    // Lifetime guard for `conn`: TCP close events can arrive (during shutdown) after the
++    // connection that owned this stream has been destroyed; touching `conn` then is a
++    // use-after-free (finding G17).  `conn_tracked` is false if the connection wasn't owned by a
++    // shared_ptr when the stream was created, in which case we keep the old (unguarded) behaviour.
++    std::weak_ptr<Connection> conn_weak;
++    bool conn_tracked{false};
++    bool
++    conn_gone() const
++    {
++      return conn_tracked && conn_weak.expired();
++    }
++
+     // Callback(s) to invoke once we have the requested amount of space available in the buffer.
+     std::queue<unblocked_callback_t> unblocked_callbacks;
+     void
+--- a/llarp/quic/tunnel.cpp
++++ b/llarp/quic/tunnel.cpp
+@@ -80,17 +80,61 @@
+       }
+     }
+ 
++    // Shuts down the write side of `tcp` once all queued writes are flushed (libuv runs a shutdown
++    // request after pending writes), then -- if the stream has already let go of the socket --
++    // closes it.  Safe to call more than once.
+     void
+-    close_tcp_pair(quic::Stream& st, std::optional<uint64_t> /*errcode*/)
++    shutdown_tcp_write(uvw::TCPHandle& tcp)
+     {
+-      if (auto tcp = st.data<uvw::TCPHandle>())
++      if (tcp.closing() || !tcp.writable())
++        return;  // already shut down (or shutting down) or closing
++      tcp.once<uvw::ShutdownEvent>([](const uvw::ShutdownEvent&, uvw::TCPHandle& t) {
++        LogTrace("TCP write side shut down");
++        if (!t.data<Stream>() && !t.closing())
++          t.close();  // the stream finished while the shutdown was pending
++      });
++      tcp.shutdown();
++    }
++
++    // The stream is fully finished (both directions, or reset).  Release the TCP socket without
++    // dropping data still queued for it: uv_close() would cancel pending writes, so if the write
++    // side isn't shut down yet we shut it down first and close in the ShutdownEvent handler.
++    void
++    close_tcp_pair(quic::Stream& st, std::optional<uint64_t> errcode)
++    {
++      auto tcp = st.data<uvw::TCPHandle>();
++      st.data(nullptr);
++      if (!tcp)
++        return;
++      tcp->data(nullptr);  // unlink first so no handler touches the finished stream
++      if (tcp->closing())
++        return;
++      if (errcode)
+       {
+-        LogTrace("Closing TCP connection");
++        LogDebug("Stream reset (code ", *errcode, "); closing TCP connection");
+         tcp->close();
+       }
++      else if (tcp->writable())
++      {
++        LogTrace("Stream finished; flushing and closing TCP connection");
++        shutdown_tcp_write(*tcp);
++      }
++      else if (tcp->empty<uvw::ShutdownEvent>())
++      {
++        LogTrace("Stream finished after TCP write shutdown; closing TCP connection");
++        tcp->close();  // shutdown already completed
++      }
++      // else: a shutdown is still pending; its handler sees data()==null and closes the socket.
+     };
++
+     // Creates a new tcp handle that forwards incoming data/errors/closes into appropriate actions
+     // on the given quic stream.
++    //
++    // Half-close is passed through in both directions (findings G1/G2):
++    //   - TCP EOF from the local socket  -> stop reading, send FIN on the stream (graceful close())
++    //   - FIN from the remote stream     -> flush queued writes, shutdown() the TCP write side
++    //   - both directions finished       -> close_tcp_pair (called by the stream on full close)
++    // Errors and resets still tear down both sides immediately.
+     void
+     install_stream_forwarding(uvw::TCPHandle& tcp, Stream& stream)
+     {
+@@ -98,24 +142,30 @@
+       stream.weak_data(tcp.weak_from_this());
+ 
+       tcp.clear();  // Clear any existing initial event handlers
++      tcp.noDelay(true);  // no Nagle delay on top of the tunnel (helper contract §4)
+ 
+       tcp.on<uvw::CloseEvent>([](auto&, uvw::TCPHandle& c) {
+         // This fires sometime after we call `close()` to signal that the close is done.
+         if (auto stream = c.data<Stream>())
+         {
+-          LogInfo("Local TCP connection closed, closing associated quic stream ", stream->id());
++          LogDebug("Local TCP connection closed, closing associated quic stream ", stream->id());
+           stream->close();
+           stream->data(nullptr);
+         }
+         c.data(nullptr);
+       });
+       tcp.on<uvw::EndEvent>([](auto&, uvw::TCPHandle& c) {
+-        // This fires on eof, most likely because the other side of the TCP connection closed it.
+-        LogInfo("EOF on connection to ", c.peer().ip, ":", c.peer().port);
+-        c.close();
++        // EOF: the local peer finished sending.  Forward that as a FIN but keep the socket open so
++        // the response can still be written back to it (half-close).
++        LogDebug("EOF on connection to ", c.peer().ip, ":", c.peer().port, "; sending FIN");
++        c.stop();
++        if (auto stream = c.data<Stream>())
++          stream->close();  // graceful: FIN after any buffered data
++        else if (!c.closing())
++          c.close();
+       });
+       tcp.on<uvw::ErrorEvent>([](const uvw::ErrorEvent& e, uvw::TCPHandle& tcp) {
+-        LogError(
++        LogWarn(
+             "ErrorEvent[",
+             e.name(),
+             ": ",
+@@ -131,10 +181,18 @@
+           stream->data(nullptr);
+           tcp.data(nullptr);
+         }
+-        // tcp.closeReset();
++        if (!tcp.closing())
++          tcp.close();  // previously leaked: the handle was never closed after an error
+       });
+       tcp.on<uvw::DataEvent>(on_outgoing_data);
+       stream.data_callback = on_incoming_data;
++      stream.fin_callback = [](Stream& st) {
++        if (auto tcp = st.data<uvw::TCPHandle>())
++        {
++          LogDebug("Remote finished stream ", st.id(), "; shutting down TCP write side");
++          shutdown_tcp_write(*tcp);
++        }
++      };
+       stream.close_callback = close_tcp_pair;
+     }
+     // This initial data handler is responsible for pulling off the initial stream data that comes
+@@ -258,14 +316,14 @@
+         return false;
+       }
+ 
+-      auto lokinet_addr = var::visit([](auto&& remote) { return remote.ToString(); }, *remote);
++      auto lokinet_addr = std::visit([](auto&& remote) { return remote.ToString(); }, *remote);
+       auto tunnel_to = allow_connection(lokinet_addr, port);
+       if (not tunnel_to)
+         return false;
+       LogInfo("quic stream from ", lokinet_addr, " to ", port, " tunnelling to ", *tunnel_to);
+ 
+       auto tcp = get_loop()->resource<uvw::TCPHandle>();
+-      auto error_handler = tcp->once<uvw::ErrorEvent>(
++      tcp->once<uvw::ErrorEvent>(
+           [&stream, to = *tunnel_to](const uvw::ErrorEvent&, uvw::TCPHandle&) {
+             LogWarn("Failed to connect to ", to, ", shutting down quic stream");
+             stream.close(tunnel::ERROR_CONNECT);
+@@ -275,8 +333,7 @@
+       // tunnel to let the other end know the connection was successful, then set up regular
+       // stream handling to handle any other to/from data.
+       tcp->once<uvw::ConnectEvent>(
+-          [streamw = stream.weak_from_this(), error_handler = std::move(error_handler)](
+-              const uvw::ConnectEvent&, uvw::TCPHandle& tcp) {
++          [streamw = stream.weak_from_this()](const uvw::ConnectEvent&, uvw::TCPHandle& tcp) {
+             auto peer = tcp.peer();
+             auto stream = streamw.lock();
+             if (!stream)
+@@ -466,7 +523,13 @@
+         if (auto it = client_tunnels_.find(*pport); it != client_tunnels_.end())
+         {
+           it->second.pending_incoming.emplace(std::move(client));
+-          flush_pending_incoming(it->second);
++          if (it->second.lost)
++            redial(*pport);  // the previous quic connection was lost (G29)
++          else
++          {
++            probe_if_quiet(*pport);
++            flush_pending_incoming(it->second);
++          }
+           return;
+         }
+         tcp_tunnel.data(nullptr);
+@@ -511,7 +574,9 @@
+         return;
+       SockAddr dest{maybe_convo->ToV6()};
+       dest.setPort(port);
+-      make_client(dest, *client_tunnels_.find(pport));
++      auto row = client_tunnels_.find(pport);
++      row->second.convo = *maybe_convo;
++      make_client(dest, *row);
+     };
+ 
+     if (!maybe_remote)
+@@ -523,17 +588,25 @@
+           [this,
+            after_path = std::move(after_path),
+            pport = pport,
++           port,
+            remote_addr = std::move(remote_addr)](auto maybe_remote) {
+             if (not continue_connecting(
+                     pport, (bool)maybe_remote, "endpoint ONS lookup", remote_addr))
+               return;
+             service_endpoint_.MarkAddressOutbound(*maybe_remote);
++            if (auto it = client_tunnels_.find(pport); it != client_tunnels_.end())
++            {
++              it->second.remote = *maybe_remote;
++              it->second.remote_port = port;
++            }
+             service_endpoint_.EnsurePathTo(*maybe_remote, after_path, open_timeout);
+           });
+       return result;
+     }
+ 
+     auto& remote = *maybe_remote;
++    ct.remote = remote;
++    ct.remote_port = port;
+ 
+     // See if we have an existing convo tag we can use to start things immediately
+     if (auto maybe_convo = service_endpoint_.GetBestConvoTagFor(remote))
+@@ -541,7 +614,35 @@
+     else
+     {
+       service_endpoint_.MarkAddressOutbound(remote);
+-      service_endpoint_.EnsurePathTo(remote, after_path, open_timeout);
++      // Building a path to the remote often takes longer than one open_timeout on mainnet; give
++      // it several attempts before aborting the tunnel, whose local port would otherwise be dead
++      // for good (finding G20).
++      auto attempt = std::make_shared<std::function<void(std::optional<service::ConvoTag>)>>();
++      *attempt = [this,
++                  remote,
++                  pport = pport,
++                  remote_addr,
++                  tries = std::make_shared<int>(1),
++                  after_path = std::move(after_path),
++                  self = std::weak_ptr{attempt}](std::optional<service::ConvoTag> maybe_convo) {
++        if (!maybe_convo && *tries < open_attempts && client_tunnels_.count(pport))
++        {
++          ++*tries;
++          LogInfo(
++              "path to ", remote_addr, " not ready yet; retrying (attempt ", *tries, "/", open_attempts, ")");
++          if (auto again = self.lock())
++          {
++            // the pending hook owns a strong reference, keeping the retry chain alive
++            service_endpoint_.EnsurePathTo(
++                remote, [again](auto c) { (*again)(std::move(c)); }, open_timeout);
++            return;
++          }
++        }
++        after_path(maybe_convo);
++      };
++      // Each pending hook holds a strong reference to `attempt`; it is freed after the last call.
++      service_endpoint_.EnsurePathTo(
++          remote, [attempt](auto maybe_convo) { (*attempt)(std::move(maybe_convo)); }, open_timeout);
+     }
+ 
+     return result;
+@@ -567,7 +668,21 @@
+       tcp.reset();
+     }
+     for (auto& conn : conns)
+-      conn->close();
++    {
++      if (!conn)
++        continue;
++      // Unlink first: the CloseEvent fires later (during the loop's closing phase), possibly
++      // after this tunnel's quic Client and its connection are gone (finding G17).
++      if (auto stream = conn->data<Stream>())
++      {
++        stream->data(nullptr);
++        stream->close_callback = nullptr;
++        stream->fin_callback = nullptr;
++      }
++      conn->data(nullptr);
++      if (!conn->closing())
++        conn->close();
++    }
+     conns.clear();
+ 
+     while (not pending_incoming.empty())
+@@ -588,6 +703,7 @@
+     auto& [pport, tunnel] = row;
+     assert(not tunnel.client);
+     tunnel.client = std::make_unique<Client>(service_endpoint_, remote, pport);
++    tunnel.lost = false;
+     auto conn = tunnel.client->get_connection();
+ 
+     conn->on_stream_available = [this, id = row.first](Connection&) {
+@@ -595,6 +711,189 @@
+       if (auto it = client_tunnels_.find(id); it != client_tunnels_.end())
+         flush_pending_incoming(it->second);
+     };
++    // Deferred: we are inside the connection's own call stack and will destroy it.
++    conn->on_closed = [this, id = row.first](Connection& c) {
++      // The handshake never completed, or the peer went quiet for the idle timeout: the lokinet
++      // session under this connection is presumably dead too (e.g. the remote restarted).
++      const bool peer_silent = c.idle_expired or not c.get_handshake_completed();
++      const bool redial_now = c.probe_failed;
++      service_endpoint_.Loop()->call_soon([this, id, peer_silent, redial_now] {
++        client_connection_lost(id, peer_silent, redial_now);
++      });
++    };
++  }
++
++  // After a device sleep or a network change the quic connection can look fine for up to the
++  // idle timeout (30 s) while the peer is long gone: any packet we send first restarts ngtcp2's
++  // idle timer.  So when a new local connection arrives and the peer has made no stream progress
++  // for `ProbeQuietAfter`, give it `ProbeTimeout` to acknowledge or answer the stream we are about
++  // to open.  Packets already buffered in the socket during a freeze don't count.  If nothing,
++  // declare the
++  // connection lost (peer silent: the lokinet session is dropped too) and redial at once.  An
++  // active connection is never probed, so this adds no traffic.  The local connection that
++  // triggered the probe fails fast instead of hanging; clients retry (OkHttp does for idempotent
++  // requests), and the redial is already under way by then.
++  void
++  TunnelManager::probe_if_quiet(uint16_t pseudo_port)
++  {
++    static constexpr auto ProbeQuietAfter = 3s;
++    static constexpr auto ProbeTimeout = 6s;
++    static constexpr auto ProbeDrain = 250ms;  // below any onion round trip measured (357 ms min)
++    auto it = client_tunnels_.find(pseudo_port);
++    if (it == client_tunnels_.end() or not it->second.client or it->second.probing)
++      return;
++    auto conn = it->second.client->get_connection();
++    if (not conn or not conn->get_handshake_completed())
++      return;  // the handshake has its own timeout
++    const auto since = std::chrono::steady_clock::now();
++    if (since - conn->last_progress < ProbeQuietAfter)
++      return;
++    if (conn->get_streams_available() <= 0)
++      return;  // the new connection has to wait for a stream, so nothing will be sent: no verdict
++    it->second.probing = true;
++    service_endpoint_.Loop()->call_later(
++        ProbeTimeout, [this, pseudo_port, since, weak = std::weak_ptr<Connection>{conn}] {
++          auto it = client_tunnels_.find(pseudo_port);
++          if (it == client_tunnels_.end())
++            return;
++          it->second.probing = false;
++          auto conn = weak.lock();
++          if (not conn or not it->second.client or it->second.client->get_connection() != conn)
++            return;  // that connection is gone already
++          // Alive: stream progress, or any packet once those buffered in the socket during a
++          // freeze are drained (e.g. the ACK of a stream whose backend is slow to connect).
++          if (conn->last_progress >= since or conn->last_rx >= since + ProbeDrain or conn->closing
++              or conn->draining)
++            return;
++          LogWarn(
++              "quic tunnel :",
++              pseudo_port,
++              ": no reply from the remote within ",
++              ProbeTimeout.count(),
++              "s after a quiet period; treating the connection as lost");
++          conn->close_peer_silent();
++        });
++  }
++
++  void
++  TunnelManager::client_connection_lost(uint16_t pseudo_port, bool peer_silent, bool redial_now)
++  {
++    auto it = client_tunnels_.find(pseudo_port);
++    if (it == client_tunnels_.end() or not it->second.client)
++      return;
++    auto& ct = it->second;
++    const size_t failed = fail_pending(ct);
++    LogWarn(
++        "QUIC connection for tunnel :",
++        pseudo_port,
++        " lost; closed ",
++        failed,
++        " waiting local connection(s); the next one will redial");
++    // Open streams were already failed by Connection::notify_lost.
++    ct.client.reset();
++    if (peer_silent and ct.convo)
++    {
++      // Otherwise the redial gets the same (dead) convo tag back and each handshake times out
++      // until the remote's reset finally gets through (102 s after a SNApp restart in testing).
++      LogInfo("dropping the lokinet session under quic tunnel :", pseudo_port, " (peer silent)");
++      service_endpoint_.ForgetConvoTag(*ct.convo);
++    }
++    ct.convo.reset();
++    ct.lost = true;
++    ct.probing = false;
++    if (redial_now)
++      redial(pseudo_port);
++  }
++
++  size_t
++  TunnelManager::fail_pending(ClientTunnel& ct)
++  {
++    size_t failed = 0;
++    while (not ct.pending_incoming.empty())
++    {
++      if (auto tcp = ct.pending_incoming.front().lock(); tcp and not tcp->closing())
++      {
++        tcp->clear();
++        tcp->close();
++        ++failed;
++      }
++      ct.pending_incoming.pop();
++    }
++    return failed;
++  }
++
++  void
++  TunnelManager::redial(uint16_t pseudo_port)
++  {
++    auto it = client_tunnels_.find(pseudo_port);
++    if (it == client_tunnels_.end())
++      return;
++    auto& ct = it->second;
++    if (ct.redialing or ct.client or not ct.remote)
++      return;
++    ct.redialing = true;
++    LogInfo("redialing quic tunnel :", pseudo_port);
++    auto connect = [this, pseudo_port](std::optional<service::ConvoTag> maybe_convo) {
++      auto it = client_tunnels_.find(pseudo_port);
++      if (it == client_tunnels_.end())
++        return;
++      auto& ct = it->second;
++      if (ct.client)
++        return;
++      if (not maybe_convo)
++      {
++        // One attempt failed; a retry below may still succeed.  The deadline timer gives up.  Do
++        // not touch `redialing` here: this can arrive after the deadline (the lookup may take 32 s)
++        // and would leave the tunnel marked as redialing with nothing left to clear it.
++        LogInfo("redial attempt for quic tunnel :", pseudo_port, " found no path yet");
++        return;
++      }
++      ct.redialing = false;
++      SockAddr dest{maybe_convo->ToV6()};
++      dest.setPort(ct.remote_port);
++      ct.convo = *maybe_convo;
++      make_client(dest, *it);
++    };
++    // The path/session lookup can sit far longer than any client waits (a half-open session is
++    // only given up after ~50 s): bound it.  A late result still creates the connection.
++    constexpr auto RedialDeadline = 20s;
++    constexpr auto RedialRetryInterval = 6s;  // > the endpoint's 5 s introset lookup filter
++    service_endpoint_.Loop()->call_later(
++        RedialDeadline, [this, pseudo_port, gen = ++ct.redial_gen] {
++          auto it = client_tunnels_.find(pseudo_port);
++          if (it == client_tunnels_.end() or it->second.redial_gen != gen or it->second.client
++              or not it->second.redialing)
++            return;
++          it->second.redialing = false;
++          LogWarn(
++              "redial of quic tunnel :", pseudo_port, " not connected within 20s; closed ",
++              fail_pending(it->second), " waiting connection(s)");
++        });
++    // A fresh path/session: the old convo tag may be the reason the connection died.
++    service_endpoint_.MarkAddressOutbound(*ct.remote);
++    auto attempt = [this, pseudo_port, connect] {
++      auto it = client_tunnels_.find(pseudo_port);
++      if (it == client_tunnels_.end() or it->second.client or not it->second.remote)
++        return;
++      if (not service_endpoint_.EnsurePathTo(*it->second.remote, connect, open_timeout * open_attempts))
++        connect(std::nullopt);
++    };
++    attempt();
++    // A redial often starts at the worst moment: right after a network change or a device
++    // sleep, when our own paths are dead too, so its introset lookups are lost and only time out
++    // much later.  Re-issue it while waiting: each retry sends fresh lookups over whatever paths
++    // exist by then (the endpoint's 5 s lookup filter has expired), and any attempt that succeeds
++    // connects the tunnel.
++    for (auto delay : {RedialRetryInterval, 2 * RedialRetryInterval})
++      service_endpoint_.Loop()->call_later(
++          delay, [this, pseudo_port, attempt, gen = ct.redial_gen] {
++            auto it = client_tunnels_.find(pseudo_port);
++            if (it == client_tunnels_.end() or it->second.redial_gen != gen or it->second.client
++                or not it->second.redialing)
++              return;
++            LogInfo("redial of quic tunnel :", pseudo_port, " still waiting; retrying");
++            attempt();
++          });
+   }
+ 
+   void
+@@ -673,7 +972,17 @@
+ 
+       if (not ep)
+       {
+-        LogWarn("Incoming quic packet to invalid/closed client; dropping");
++        std::string known;
++        for (const auto& [p, t] : client_tunnels_)
++          known += (known.empty() ? "" : ",") + std::to_string(p) + (t.client ? "" : "(no client)");
++        LogDebug(
++            "Incoming quic packet to invalid/closed client pport ",
++            pseudo_port,
++            " (",
++            data.size(),
++            "B; open client tunnels: ",
++            known.empty() ? "none" : known,
++            "); dropping");
+         return;
+       }
+ 
+--- a/llarp/quic/tunnel.hpp
++++ b/llarp/quic/tunnel.hpp
+@@ -48,6 +48,8 @@
+     // Timeout for the next `open()`.  Note that when `open()` is given a ONS name to resolve this
+     // includes the resolution time.
+     std::chrono::milliseconds open_timeout = 4s;
++    // How many path-build attempts of open_timeout each before a new tunnel is aborted (G20).
++    int open_attempts = 8;
+ 
+     TunnelManager(EndpointBase& endpoint);
+ 
+@@ -154,6 +156,18 @@
+       // Queue of incoming connections that are waiting for a stream to become available (either
+       // because we are still handshaking, or we reached the stream limit).
+       std::queue<std::weak_ptr<uvw::TCPHandle>> pending_incoming;
++      // Where this tunnel goes (set once the remote is known), so it can redial after its quic
++      // connection is lost (finding G29).
++      std::optional<EndpointBase::AddressVariant_t> remote;
++      uint16_t remote_port = 0;
++      bool redialing = false;
++      // Set when the quic connection was lost; the next accepted connection redials.
++      bool lost = false;
++      // A liveness probe is pending on the current connection (probe_if_quiet).
++      bool probing = false;
++      uint64_t redial_gen = 0;
++      // The lokinet session the current quic client runs over.
++      std::optional<service::ConvoTag> convo;
+ 
+       ~ClientTunnel();
+     };
+@@ -175,6 +189,23 @@
+     void
+     flush_pending_incoming(ClientTunnel& ct);
+ 
++    // The tunnel's quic connection is gone: fail its waiting TCP connections, drop the client.
++    void
++    client_connection_lost(uint16_t pseudo_port, bool peer_silent, bool redial_now);
++
++    // A new local connection arrived on a tunnel whose quic connection has heard nothing from the
++    // peer for a while: make sure the peer is still there (see tunnel.cpp).
++    void
++    probe_if_quiet(uint16_t pseudo_port);
++
++    // Re-establish the quic connection of a tunnel whose previous one was lost.
++    void
++    redial(uint16_t pseudo_port);
++
++    // Close every TCP connection still waiting for a stream on this tunnel.
++    static size_t
++    fail_pending(ClientTunnel& ct);
++
+     // Server instance; this listens on pseudo-port 0 (if it listens).  This is automatically
+     // instantiated the first time `listen()` is called; if not instantiated we simply drop any
+     // inbound client-to-server quic packets.
+--- a/llarp/router/i_outbound_session_maker.hpp
++++ b/llarp/router/i_outbound_session_maker.hpp
+@@ -67,6 +67,17 @@
+ 
+     virtual bool
+     ShouldConnectTo(const RouterID& router) const = 0;
++
++    /// android (G44): the remote closed a link we had only just dialled.  A relay does this when it
++    /// still holds a link to our identity from our previous address (see OnSessionRejected).
++    virtual void
++    OnSessionRejected(const RouterID& router) = 0;
++
++    /// android (G44): an established outbound link was lost without the relay hearing of it (timed
++    /// out, or closed by Router::Freeze when the gateway went).  The relay may keep its end for
++    /// minutes; see OnSessionRejected.
++    virtual void
++    OnLinkTimedOut(const RouterID& router) = 0;
+   };
+ 
+ }  // namespace llarp
+--- a/llarp/router/outbound_message_handler.cpp
++++ b/llarp/router/outbound_message_handler.cpp
+@@ -235,6 +235,11 @@
+       m_queueStats.queued++;
+       uint32_t queueSize = outboundQueue.size();
+       m_queueStats.queueWatermark = std::max(queueSize, m_queueStats.queueWatermark);
++      // android (G43): nothing else sends what is on this queue.  Without this a message (a path build,
++      // say) queued while all links are quiet sat here until unrelated traffic ran the pump; on a
++      // fresh start that was often the links timing out 25s later.  Safe from any thread, and
++      // repeated triggers coalesce.
++      _router->TriggerPump();
+     }
+ 
+     return true;
+--- a/llarp/router/outbound_session_maker.cpp
++++ b/llarp/router/outbound_session_maker.cpp
+@@ -9,6 +9,7 @@
+ #include <llarp/link/i_link_manager.hpp>
+ #include <llarp/util/meta/memfn.hpp>
+ #include <llarp/util/thread/threading.hpp>
++#include <llarp/constants/link_layer.hpp>
+ #include <llarp/util/status.hpp>
+ #include <llarp/crypto/crypto.hpp>
+ #include <utility>
+@@ -135,6 +136,13 @@
+     return pendingSessions.find(router) != pendingSessions.end();
+   }
+ 
++  size_t
++  OutboundSessionMaker::NumberOfPendingSessions() const
++  {
++    util::Lock l(_mutex);
++    return pendingSessions.size();
++  }
++
+   void
+   OutboundSessionMaker::ConnectToRandomRouters(int numDesired)
+   {
+@@ -153,7 +161,7 @@
+         break;
+ 
+       exclude.insert(other.pubkey);
+-      if (not _rcLookup->SessionIsAllowed(other.pubkey))
++      if (not _rcLookup->SessionIsAllowed(other.pubkey) or RecentlyRejected(other.pubkey))
+       {
+         continue;
+       }
+@@ -164,8 +172,11 @@
+       }
+ 
+     } while (remainingDesired > 0);
+-    LogDebug(
+-        "connecting to ", numDesired - remainingDesired, " out of ", numDesired, " random routers");
++    if (remainingDesired == numDesired)
++      LogWarn("wanted ", numDesired, " random router sessions but started none");
++    else
++      LogDebug(
++          "connecting to ", numDesired - remainingDesired, " out of ", numDesired, " random routers");
+   }
+ 
+   // TODO: this
+@@ -210,6 +221,7 @@
+     if (not job->link->TryEstablishTo(job->rc))
+     {
+       l.unlock();
++      LogWarn("could not start a link session to ", router);
+       FinalizeRequest(router, SessionResult::EstablishFail);
+     }
+   }
+@@ -233,6 +245,7 @@
+       if (not link)
+       {
+         l.unlock();
++        LogWarn("no compatible link for ", router);
+         FinalizeRequest(router, SessionResult::NoLink);
+         return;
+       }
+@@ -247,6 +260,15 @@
+     }
+     else
+     {
++      LogDebug(
++          "not dialling ",
++          router,
++          ": connected=",
++          _linkManager->NumberOfConnectedRouters(),
++          " pending=",
++          NumberOfPendingSessions(),
++          " max=",
++          maxConnectedRouters);
+       FinalizeRequest(router, SessionResult::NoLink);
+     }
+   }
+@@ -261,6 +283,9 @@
+     if (_router->IsServiceNode())
+       return true;
+ 
++    if (RecentlyRejected(router))
++      return false;
++
+     size_t numPending = 0;
+     {
+       util::Lock lock(_mutex);
+@@ -271,6 +296,55 @@
+     return _linkManager->NumberOfConnectedRouters() + numPending < maxConnectedRouters;
+   }
+ 
++  // android (G44): a relay keeps an inbound link from a client for up to DefaultLinkSessionLifetime
++  // (5 min) after the last packet it got on it.  Until then a re-dial to it is wasted:
++  //  - from a new address (network switch, NAT rebinding) the relay ACKs our handshake and closes
++  //    the link at once ("too many session for", ILinkLayer::MapAddr);
++  //  - from the same address (a blip longer than our 25 s link timeout) it hands our handshake to
++  //    the stale link, which cannot decrypt it, and nothing comes back: the dial times out.
++  // Path persistence re-dialled the same relays every few seconds for up to 5 min and few new
++  // first hops were tried.  So leave such a relay alone for that long and dial others; a client
++  // has hundreds to choose from.  Relays (service nodes) don't do this.
++  void
++  OutboundSessionMaker::AvoidRelay(const RouterID& router, std::string_view why)
++  {
++    if (_router->IsServiceNode())
++      return;
++    const auto now = _router->Now();
++    {
++      util::Lock lock(_mutex);
++      for (auto itr = rejectedUntil.begin(); itr != rejectedUntil.end();)
++      {
++        if (itr->second <= now)
++          itr = rejectedUntil.erase(itr);
++        else
++          ++itr;
++      }
++      rejectedUntil[router] = now + DefaultLinkSessionLifetime;
++    }
++    LogInfo(router, " ", why, "; not dialling it for 5 min");
++  }
++
++  void
++  OutboundSessionMaker::OnSessionRejected(const RouterID& router)
++  {
++    AvoidRelay(router, "closed our new link at once (stale link from our old address?)");
++  }
++
++  void
++  OutboundSessionMaker::OnLinkTimedOut(const RouterID& router)
++  {
++    AvoidRelay(router, "link lost (timed out or network gone; its end may stay up for minutes)");
++  }
++
++  bool
++  OutboundSessionMaker::RecentlyRejected(const RouterID& router) const
++  {
++    util::Lock lock(_mutex);
++    const auto itr = rejectedUntil.find(router);
++    return itr != rejectedUntil.end() and _router->Now() < itr->second;
++  }
++
+   void
+   OutboundSessionMaker::InvalidRouter(const RouterID& router)
+   {
+--- a/llarp/router/outbound_session_maker.hpp
++++ b/llarp/router/outbound_session_maker.hpp
+@@ -7,6 +7,7 @@
+ 
+ #include <llarp/profiling.hpp>
+ 
++#include <string_view>
+ #include <unordered_map>
+ #include <list>
+ #include <memory>
+@@ -43,6 +44,10 @@
+     bool
+     HavePendingSessionTo(const RouterID& router) const override EXCLUDES(_mutex);
+ 
++    /// Diagnostics (G26): sessions being looked up or dialled.
++    size_t
++    NumberOfPendingSessions() const EXCLUDES(_mutex);
++
+     void
+     ConnectToRandomRouters(int numDesired) override;
+ 
+@@ -53,6 +58,12 @@
+     ShouldConnectTo(const RouterID& router) const override EXCLUDES(_mutex);
+ 
+     void
++    OnSessionRejected(const RouterID& router) override EXCLUDES(_mutex);
++
++    void
++    OnLinkTimedOut(const RouterID& router) override EXCLUDES(_mutex);
++
++    void
+     Init(
+         AbstractRouter* router,
+         ILinkManager* linkManager,
+@@ -105,6 +116,15 @@
+ 
+     std::unordered_map<RouterID, CallbacksQueue> pendingCallbacks GUARDED_BY(_mutex);
+ 
++    /// android (G44): relays that rejected a fresh link, and until when we leave them alone.
++    std::unordered_map<RouterID, llarp_time_t> rejectedUntil GUARDED_BY(_mutex);
++
++    bool
++    RecentlyRejected(const RouterID& router) const EXCLUDES(_mutex);
++
++    void
++    AvoidRelay(const RouterID& router, std::string_view why) EXCLUDES(_mutex);
++
+     AbstractRouter* _router = nullptr;
+     ILinkManager* _linkManager = nullptr;
+     I_RCLookupHandler* _rcLookup = nullptr;
+--- a/llarp/router/rc_lookup_handler.cpp
++++ b/llarp/router/rc_lookup_handler.cpp
+@@ -262,8 +262,11 @@
+   }
+ 
+   void
+-  RCLookupHandler::PeriodicUpdate(llarp_time_t now)
++  RCLookupHandler::PeriodicUpdate(llarp_time_t /*now*/)
+   {
++    // android (G39): staleness is time awake, like NodeDB::Entry::insertedAt: since G36 time_now_ms()
++    // counts a suspend, and one longer than 4 h looked up and then purged every router we know.
++    const auto awake = time_awake_ms();
+     // try looking up stale routers
+     std::unordered_set<RouterID> routersToLookUp;
+ 
+@@ -273,14 +276,14 @@
+             return;
+           routersToLookUp.insert(rc.pubkey);
+         },
+-        now - RouterContact::UpdateInterval);
++        awake - RouterContact::UpdateInterval);
+ 
+     for (const auto& router : routersToLookUp)
+     {
+       GetRC(router, nullptr, true);
+     }
+ 
+-    _nodedb->RemoveStaleRCs(_bootstrapRouterIDList, now - RouterContact::StaleInsertionAge);
++    _nodedb->RemoveStaleRCs(_bootstrapRouterIDList, awake - RouterContact::StaleInsertionAge);
+   }
+ 
+   void
+--- a/llarp/router/router.cpp
++++ b/llarp/router/router.cpp
+@@ -224,10 +224,20 @@
+   {
+     if (IsServiceNode())
+       return;
+-    linkManager().ForEachPeer([](auto peer) {
+-      if (peer)
+-        peer->Close();
++    // android (G44): this runs when the default gateway has gone, so our CLOS can't reach the relays
++    // and they keep their end of these links for minutes (see OutboundSessionMaker::AvoidRelay).
++    // Re-dialling them after the network returns on the same address was silently ignored for up
++    // to 5 min (seen: no link at all for ~4 min after a 60 s outage), so leave them alone too.
++    std::vector<RouterID> lost;
++    linkManager().ForEachPeer([&lost](auto peer) {
++      if (not peer)
++        return;
++      if (not peer->IsInbound() and peer->IsEstablished())
++        lost.emplace_back(peer->GetPubKey());
++      peer->Close();
+     });
++    for (const auto& r : lost)
++      _outboundSessionMaker.OnLinkTimedOut(r);
+   }
+ 
+   void
+@@ -410,8 +420,11 @@
+ 
+     if (log::get_level_default() != log::Level::off)
+       log::reset_level(conf.logging.m_logLevel);
+-    log::clear_sinks();
+-    log::add_sink(log_type, conf.logging.m_logFile);
++    if (not conf.logging.m_keepSinks)
++    {
++      log::clear_sinks();
++      log::add_sink(log_type, conf.logging.m_logFile);
++    }
+ 
+     enableRPCServer = conf.api.m_enableRPCServer;
+ 
+@@ -664,9 +677,9 @@
+     ident_keyfile = m_keyManager->m_idKeyPath;
+ 
+     if (auto maybe_ip = conf.links.PublicAddress)
+-      _ourAddress = var::visit([](auto&& ip) { return SockAddr{ip}; }, *maybe_ip);
++      _ourAddress = std::visit([](auto&& ip) { return SockAddr{ip}; }, *maybe_ip);
+     else if (auto maybe_ip = conf.router.PublicIP)
+-      _ourAddress = var::visit([](auto&& ip) { return SockAddr{ip}; }, *maybe_ip);
++      _ourAddress = std::visit([](auto&& ip) { return SockAddr{ip}; }, *maybe_ip);
+ 
+     if (_ourAddress)
+     {
+@@ -1063,12 +1076,38 @@
+     _linkManager.CheckPersistingSessions(now);
+ 
+     size_t connected = NumberOfConnectedRouters();
++    size_t relaysEstablished = connected;
+     if (not isSvcNode)
+     {
+       connected += _linkManager.NumberOfPendingConnections();
+-    }
+-
+-    const int interval = isSvcNode ? 5 : 2;
++      // Finding G25: a client's startup explore talks to every bootstrap node, and each DHT send
++      // persists that session for a minute (re-dialling unreachable ones).  Those sessions filled
++      // min-connections, so no other relay was dialled for 60 s, yet bootstrap nodes are never
++      // used as first hops (SelectFirstHop): every cold start waited ~60 s for its first path.
++      size_t bootstrapSessions = 0;
++      size_t bootstrapEstablished = 0;
++      for (const auto& rc : bootstrapRCList)
++      {
++        const bool established = _linkManager.HasSessionTo(rc.pubkey);
++        if (established or _outboundSessionMaker.HavePendingSessionTo(rc.pubkey))
++          ++bootstrapSessions;
++        if (established)
++          ++bootstrapEstablished;
++      }
++      connected -= std::min(connected, bootstrapSessions);
++      const size_t established = NumberOfConnectedRouters();
++      relaysEstablished = established - std::min(established, bootstrapEstablished);
++    }
++
++    // android (G47): upstream explores every 2 s on a client, through every connected relay, for
++    // ever.  Once the nodedb is well filled that only re-fetches routers we already know (an idle
++    // client measured ~2 explores/s and ~11 MB/h down + 9 MB/h up, and its links never went quiet).
++    // Known RCs are refreshed separately (RCLookupHandler::PeriodicUpdate), so a full client
++    // explores once a minute; a cold or small nodedb still explores every 2 s.
++    constexpr size_t ClientNodeDBFull = 250;
++    int interval = isSvcNode ? 5 : 2;
++    if (not isSvcNode and nodedb()->NumLoaded() >= ClientNodeDBFull)
++      interval = 60;
+     const auto timepoint_now = Clock_t::now();
+     if (timepoint_now >= m_NextExploreAt and not decom)
+     {
+@@ -1109,11 +1148,50 @@
+ 
+     // if we need more sessions to routers and we are not a service node kicked from the network or
+     // we are a client we shall connect out to others
+-    if (connected < connectToNum and (LooksFunded() or not isSvcNode))
++    // Finding G28: with no working relay session (offline, captive portal, a hostile NAT) every
++    // dial times out after 5 s and was immediately replaced by a dial to another random relay:
++    // ~48 new UDP destinations a minute, forever.  That drains a phone's battery and can exhaust
++    // or trip a small router's NAT/flood protection, taking the whole network down for the user.
++    // While a client has no established (non-bootstrap) relay, space dial rounds out
++    // exponentially; any established relay resets to the normal top-up behaviour.
++    if (not isSvcNode and relaysEstablished > 0)
++      m_DialBackoff = 0s;
++    const bool dialAllowed =
++        isSvcNode or relaysEstablished > 0 or now >= m_NextDialRoundAt;
++    if (connected < connectToNum and (LooksFunded() or not isSvcNode) and dialAllowed)
+     {
+       size_t dlt = connectToNum - connected;
+       LogDebug("connecting to ", dlt, " random routers to keep alive");
+       _outboundSessionMaker.ConnectToRandomRouters(dlt);
++      if (not isSvcNode and relaysEstablished == 0)
++      {
++        constexpr auto MinDialBackoff = 5s;
++        constexpr auto MaxDialBackoff = 2min;
++        if (m_DialBackoff > 0s)
++          LogInfo("no relay session yet; next dial round in ", ToString(m_DialBackoff));
++        m_NextDialRoundAt = now + m_DialBackoff;
++        m_DialBackoff = m_DialBackoff == 0s ? MinDialBackoff
++                                             : std::min<llarp_time_t>(m_DialBackoff * 2, MaxDialBackoff);
++      }
++    }
++
++    // Diagnostics (G26): a client with no usable relay session can build no path at all.  Say so
++    // (rate-limited) with every input to the reconnect decision above.
++    if (not isSvcNode and now >= m_NextNoSessionsWarn
++        and (connected == 0 or NumberOfConnectedRouters() == 0))
++    {
++      m_NextNoSessionsWarn = now + 30s;
++      log::warning(
++          logcat,
++          "no usable relay sessions: counted={} established={} link-pending={} "
++          "maker-pending={} target={} nodedb={} bootstrap={}",
++          connected,
++          NumberOfConnectedRouters(),
++          _linkManager.NumberOfPendingConnections(),
++          _outboundSessionMaker.NumberOfPendingSessions(),
++          connectToNum,
++          nodedb()->NumLoaded(),
++          bootstrapRCList.size());
+     }
+ 
+     _hiddenServiceContext.Tick(now);
+@@ -1164,6 +1242,7 @@
+     paths.ExpirePaths(now);
+     // update tick timestamp
+     _lastTick = llarp::time_now_ms();
++    _lastTickAwake = std::chrono::steady_clock::now();
+   }
+ 
+   bool
+@@ -1305,8 +1384,8 @@
+           const auto ai_ip = ai.IP();
+           const auto override_ip = _ourAddress->getIP();
+ 
+-          auto ai_ip_str = var::visit([](auto&& ip) { return ip.ToString(); }, ai_ip);
+-          auto override_ip_str = var::visit([](auto&& ip) { return ip.ToString(); }, override_ip);
++          auto ai_ip_str = std::visit([](auto&& ip) { return ip.ToString(); }, ai_ip);
++          auto override_ip_str = std::visit([](auto&& ip) { return ip.ToString(); }, override_ip);
+ 
+           if ((not Net().IsBogonIP(ai_ip)) and (not Net().IsBogonIP(override_ip))
+               and ai_ip != override_ip)
+@@ -1317,7 +1396,7 @@
+           ai.fromSockAddr(*_ourAddress);
+         }
+         if (RouterContact::BlockBogons && Net().IsBogon(ai.ip))
+-          throw std::runtime_error{var::visit(
++          throw std::runtime_error{std::visit(
+               [](auto&& ip) {
+                 return "cannot use " + ip.ToString()
+                     + " as a public ip as it is in a non routable ip range";
+@@ -1648,16 +1727,53 @@
+     return true;
+   }
+ 
++  namespace
++  {
++#if defined(__SANITIZE_THREAD__)
++#define LOKINET_TSAN 1
++#elif defined(__has_feature)
++#if __has_feature(thread_sanitizer)
++#define LOKINET_TSAN 1
++#endif
++#endif
++#ifdef LOKINET_TSAN
++    extern "C" void
++    __tsan_acquire(void* addr);
++    extern "C" void
++    __tsan_release(void* addr);
++#endif
++
++    // oxenmq hands jobs to its worker threads over zmq inproc sockets, a happens-before edge
++    // ThreadSanitizer cannot see, so every job's captured state looked racy (Phase 2.5).  Under
++    // TSan, mark the edge explicitly and destroy the captures on the worker, not later in the
++    // proxy thread.  A no-op wrapper otherwise.
++    std::function<void(void)>
++    tsan_handoff(std::function<void(void)> func)
++    {
++#ifdef LOKINET_TSAN
++      auto token = std::make_shared<char>();
++      __tsan_release(token.get());
++      return [token, func = std::move(func)]() mutable {
++        __tsan_acquire(token.get());
++        func();
++        func = nullptr;
++      };
++#else
++      return func;
++#endif
++    }
++  }  // namespace
++
+   void
+   Router::QueueWork(std::function<void(void)> func)
+   {
+-    m_lmq->job(std::move(func));
++    m_lmq->job(tsan_handoff(std::move(func)));
+   }
+ 
+   void
+   Router::QueueDiskIO(std::function<void(void)> func)
+   {
+-    m_lmq->job(std::move(func), m_DiskThread);
++    m_lmq->job(tsan_handoff(std::move(func)), m_DiskThread);
+   }
+ 
+   bool
+--- a/llarp/router/router.hpp
++++ b/llarp/router/router.hpp
+@@ -37,6 +37,8 @@
+ #include <llarp/util/time.hpp>
+ #include <llarp/util/service_manager.hpp>
+ 
++#include <atomic>
++#include <chrono>
+ #include <functional>
+ #include <list>
+ #include <map>
+@@ -267,6 +269,12 @@
+ 
+     llarp_time_t _lastTick = 0s;
+ 
++    // android (G37): last tick on a clock that stops during a system suspend, for LooksAlive(), which
++    // the daemon's watchdog calls from another thread.  _lastTick counts the suspend since G36, so
++    // after a sleep the watchdog could see a 'deadlock' before the loop had ticked, and abort().
++    mutable std::atomic<std::chrono::steady_clock::time_point> _lastTickAwake{
++        std::chrono::steady_clock::now()};
++
+     std::function<void(void)> _onDown;
+ 
+     void
+@@ -275,11 +283,35 @@
+       _onDown = hook;
+     }
+ 
++    // android (G51): when the tick looks stale, first ask the loop itself.  A 10 h laptop suspend on
++    // 2026-11-27 still ended in a 'deadlock' abort 18 ms after the loop had detected the time skip
++    // and thawed (G37's steady clock should have prevented that; cause not found).  Whatever makes
++    // the tick look stale, a loop that runs a no-op posted to it is not deadlocked: only if the
++    // probe has not run 10 s after it was posted do we report a deadlock.  A real hang still aborts,
++    // ~10 s later than before.
++    mutable std::atomic<std::chrono::steady_clock::time_point> _aliveProbeAt{};
++
+     bool
+     LooksAlive() const override
+     {
+-      const llarp_time_t now = Now();
+-      return now <= _lastTick || (now - _lastTick) <= llarp_time_t{30000};
++      const auto now = std::chrono::steady_clock::now();
++      if (now - _lastTickAwake.load() <= 30s)
++      {
++        _aliveProbeAt = std::chrono::steady_clock::time_point{};
++        return true;
++      }
++      const auto probe = _aliveProbeAt.load();
++      if (probe == std::chrono::steady_clock::time_point{})
++      {
++        _aliveProbeAt = now;
++        if (_loop)
++          _loop->call_soon([this] {
++            _lastTickAwake = std::chrono::steady_clock::now();
++            _aliveProbeAt = std::chrono::steady_clock::time_point{};
++          });
++        return true;
++      }
++      return now - probe <= 10s;
+     }
+ 
+     /// bootstrap RCs
+@@ -571,6 +603,10 @@
+ 
+     llarp_time_t m_LastStatsReport = 0s;
+     llarp_time_t m_NextDecommissionWarn = time_now_ms() + DECOMM_WARNING_STARTUP_DELAY;
++    llarp_time_t m_NextNoSessionsWarn = 0s;
++    /// G28: client dial backoff while no relay session is established
++    llarp_time_t m_NextDialRoundAt = 0s;
++    llarp_time_t m_DialBackoff = 0s;
+     std::shared_ptr<llarp::KeyManager> m_keyManager;
+     std::shared_ptr<PeerDb> m_peerDb;
+ 
+--- a/llarp/rpc/rpc_server.cpp
++++ b/llarp/rpc/rpc_server.cpp
+@@ -318,7 +318,7 @@
+                     util::StatusObject result;
+                     result["id"] = id;
+                     std::string localAddress;
+-                    var::visit(
++                    std::visit(
+                         [&](auto&& addr) { localAddress = addr.ToString(); }, ep->LocalAddress());
+                     result["addr"] = localAddress + ":" + std::to_string(port);
+                     if (not srvProto.empty())
+--- a/llarp/service/endpoint.cpp
++++ b/llarp/service/endpoint.cpp
+@@ -88,6 +88,29 @@
+         m_StartupLNSMappings[name] = std::make_pair(range, auth);
+       });
+ 
++      // [network]:quic-listen: register incoming stream-tunnel listeners before the first introset
++      // is built, so the endpoint advertises QUIC support from the start (Phase 3 task 3.4).
++      if (not conf.m_quicListen.empty())
++      {
++        if (not m_quic)
++        {
++          LogError("[network]:quic-listen requires a libuv event loop; ignoring");
++        }
++        else
++        {
++          for (const auto& [port, target] : conf.m_quicListen)
++          {
++            m_quic->listen(
++                [port = port, target = target](std::string_view, uint16_t p) -> std::optional<SockAddr> {
++                  if (p == port)
++                    return target;
++                  return std::nullopt;  // not ours: let the next listener decide
++                });
++            LogInfo("accepting QUIC stream tunnels to port ", port, " -> ", target);
++          }
++        }
++      }
++
+       return m_state->Configure(conf);
+     }
+ 
+@@ -335,6 +358,9 @@
+       }
+       // decay introset lookup filter
+       m_IntrosetLookupFilter.Decay(now);
++      // forget unknown-tag sightings well past their grace period (G23)
++      for (auto itr = m_UnknownTagSince.begin(); itr != m_UnknownTagSince.end();)
++        itr = now > itr->second + 1min ? m_UnknownTagSince.erase(itr) : std::next(itr);
+       // expire name cache
+       m_state->nameCache.Decay(now);
+       // expire snode sessions
+@@ -778,6 +804,16 @@
+       if (not m_PublishIntroSet)
+         return false;
+ 
++      // android (G45): the last attempt got no confirmation at all within its timeout.  This happens
++      // when paths die at once (network change): the republish on each path death goes out over
++      // paths that are dead too.  Without this the next attempt waited IntrosetPublishInterval
++      // (150 s) from that failed attempt, although new paths were ready seconds later, and the
++      // endpoint stayed unreachable meanwhile.  Retry, at most once per retry cooldown.
++      if (m_state->m_LastPublishAttempt > m_state->m_LastPublish
++          and now >= m_state->m_LastPublishAttempt + PublishIntrosetTimeout
++          and now >= m_LastIntrosetRegenAttempt + IntrosetPublishRetryCooldown)
++        return true;
++
+       const auto lastEventAt = std::max(m_state->m_LastPublishAttempt, m_state->m_LastPublish);
+       const auto next_pub = lastEventAt
+           + (m_state->m_IntroSet.HasStaleIntros(now, path::intro_stale_threshold)
+@@ -1011,7 +1047,7 @@
+       auto maybeInvalidateCache = [handler, &cache, name](auto result) {
+         if (result)
+         {
+-          var::visit(
++          std::visit(
+               [&result, &cache, name](auto&& value) {
+                 if (value.IsZero())
+                 {
+@@ -1312,6 +1348,27 @@
+     }
+ 
+     void
++    Endpoint::ForgetConvoTag(ConvoTag tag)
++    {
++      // Retire the outbound context using this tag right away, as TickRemoteSessions does for a
++      // dead one, so the next EnsurePathTo builds a fresh session instead of returning this one.
++      auto& remote = m_state->m_RemoteSessions;
++      for (auto itr = remote.begin(); itr != remote.end();)
++      {
++        if (itr->second->currentConvoTag == tag)
++        {
++          LogInfo("forgetting session T=", tag, " to ", itr->second->Addr());
++          itr->second->Stop();
++          m_state->m_DeadSessions.emplace(std::move(*itr));
++          itr = remote.erase(itr);
++        }
++        else
++          ++itr;
++      }
++      RemoveConvoTag(tag);
++    }
++
++    void
+     Endpoint::ResetConvoTag(ConvoTag tag, path::Path_ptr p, PathID_t from)
+     {
+       // send reset convo tag message
+@@ -1347,8 +1404,20 @@
+       }
+       if (not frame.AsyncDecryptAndVerify(Router()->loop(), p, m_Identity, this))
+       {
++        // Finding G23: a frame for a tag we do not know yet usually means its intro has not been
++        // processed yet (still in flight on another path, or its DH still on a worker thread).
++        // Resetting at once kills a session that is being set up; the sender retransmits, so
++        // drop quietly and reset only once the tag has stayed unknown for the grace period.
++        constexpr auto UnknownTagGrace = 10s;
++        const auto now = Now();
++        auto [itr, inserted] = m_UnknownTagSince.try_emplace(frame.T, now);
++        if (inserted or now < itr->second + UnknownTagGrace)
++          return true;
++        m_UnknownTagSince.erase(itr);
+         ResetConvoTag(frame.T, p, frame.F);
+       }
++      else
++        m_UnknownTagSince.erase(frame.T);
+       return true;
+     }
+ 
+@@ -1577,7 +1646,7 @@
+ 
+         auto session = std::make_shared<exit::SNodeSession>(
+             snode,
+-            [=](const llarp_buffer_t& buf) -> bool {
++            [=, this](const llarp_buffer_t& buf) -> bool {
+               net::IPPacket pkt;
+               if (not pkt.Load(buf))
+                 return false;
+@@ -1742,6 +1811,15 @@
+       {
+         llarp_time_t rtt = 30s;
+         std::optional<ConvoTag> ret = std::nullopt;
++        // android (G32): only consider inbound tags the remote has used recently.  When a client drops
++        // a session and dials a new one, its old tag lingers here with a measured, "ready" path and
++        // would win on RTT; replies sent on it never arrive, and sending on it (TX) keeps it from
++        // expiring.  So skip inbound tags that last received well before the remote's newest one.
++        llarp_time_t newestRx = 0s;
++        for (const auto& [tag, session] : Sessions())
++          if (session.inbound and not tag.IsZero() and session.remote.Addr() == *ptr)
++            newestRx = std::max(newestRx, session.lastRecv);
++        constexpr auto staleRxWindow = 15s;
+         for (const auto& [tag, session] : Sessions())
+         {
+           if (tag.IsZero())
+@@ -1752,6 +1830,8 @@
+             {
+               return tag;
+             }
++            if (session.inbound and session.lastRecv + staleRxWindow < newestRx)
++              continue;
+             if (session.inbound)
+             {
+               auto path = GetPathByRouter(session.replyIntro.router);
+@@ -2006,7 +2086,7 @@
+     Endpoint::SendToOrQueue(
+         const std::variant<Address, RouterID>& addr, const llarp_buffer_t& data, ProtocolType t)
+     {
+-      return var::visit([&](auto& addr) { return SendToOrQueue(addr, data, t); }, addr);
++      return std::visit([&](auto& addr) { return SendToOrQueue(addr, data, t); }, addr);
+     }
+ 
+     bool
+--- a/llarp/service/endpoint.hpp
++++ b/llarp/service/endpoint.hpp
+@@ -19,7 +19,7 @@
+ #include <optional>
+ #include <unordered_map>
+ #include <variant>
+-#include <oxenc/variant.h>
++#include <variant>
+ #include "endpoint_types.hpp"
+ #include "llarp/endpoint_base.hpp"
+ 
+@@ -396,6 +396,9 @@
+       RemoveConvoTag(const ConvoTag& remote) override;
+ 
+       void
++      ForgetConvoTag(ConvoTag tag) override;
++
++      void
+       ConvoTagTX(const ConvoTag& remote) override;
+ 
+       void
+@@ -575,6 +578,11 @@
+ 
+       /// for rate limiting introset lookups
+       util::DecayingHashSet<Address> m_IntrosetLookupFilter;
++
++      /// Finding G23: when we first saw a frame for a convotag we had no session for.  The
++      /// sender's intro frame (DH on a worker thread, maybe on another path) can still be on its
++      /// way, so such frames are dropped quietly for a grace period before the tag is reset.
++      std::unordered_map<ConvoTag, llarp_time_t> m_UnknownTagSince;
+     };
+ 
+     using Endpoint_ptr = std::shared_ptr<Endpoint>;
+--- a/llarp/service/endpoint_state.hpp
++++ b/llarp/service/endpoint_state.hpp
+@@ -16,7 +16,7 @@
+ #include <set>
+ #include <unordered_map>
+ 
+-#include <oxenc/variant.h>
++#include <variant>
+ 
+ namespace llarp
+ {
+--- a/llarp/service/lns_tracker.hpp
++++ b/llarp/service/lns_tracker.hpp
+@@ -8,7 +8,7 @@
+ 
+ #include "address.hpp"
+ #include <llarp/router_id.hpp>
+-#include <oxenc/variant.h>
++#include <variant>
+ 
+ namespace llarp::service
+ {
+--- a/llarp/service/outbound_context.cpp
++++ b/llarp/service/outbound_context.cpp
+@@ -255,10 +255,15 @@
+           t);
+ 
+       ex->hook = [self = shared_from_this(), path](auto frame) {
++        self->m_IntroFrame = frame;  // for a re-send (G42)
++        self->m_IntroPath = path;
+         if (not self->Send(std::move(frame), path))
+           return;
+         self->m_Endpoint->Loop()->call_later(
+-            self->remoteIntro.latency, [self]() { self->sentIntro = true; });
++            self->remoteIntro.latency, [self]() {
++              self->sentIntro = true;
++              self->m_IntroSentAt = self->Now();
++            });
+       };
+ 
+       ex->msg.PutBuffer(payload);
+@@ -348,6 +353,42 @@
+       {
+         SwapIntros();
+       }
++      // Finding G23: the intro is sent once, on one path.  If it is lost the remote never learns
++      // our session key, drops (then rejects) everything we send after it, and we would only give
++      // up after connectTimeout (~50 s), long after the QUIC handshake (~10 s) has failed.  With
++      // no reply at all a few seconds after sending it, send a fresh intro.
++      // G42: re-send the very same frame (same key), and stay "sent".  Clearing sentIntro and leaving
++      // it to the next packet made us not ReadyToSend, so that packet was parked behind a lookup that
++      // finds this session and does nothing: the intro was never re-sent.  A new intro has a new key,
++      // and if the first one was only slow the two sides would end up with different keys.
++      constexpr auto IntroResendAfter = 5s;
++      constexpr int MaxIntroResends = 2;
++      if (ReadyToSend() and not m_GotInboundTraffic and m_IntroResends < MaxIntroResends
++          and now >= m_IntroSentAt + IntroResendAfter + remoteIntro.latency * 2)
++      {
++        ++m_IntroResends;
++        LogWarn(
++            Name(), " no reply to intro T=", currentConvoTag, ", re-sending it (",
++            m_IntroResends, "/", MaxIntroResends, ")");
++        m_IntroSentAt = now;  // the next one is due from here, not from the first
++        const auto path = m_IntroPath.lock();
++        if (m_IntroFrame and path and path->IsReady() and path->Endpoint() == remoteIntro.router)
++          Send(m_IntroFrame, path);
++        else
++        {
++          // that path is gone (so is any reply to it), we need an intro with a new reply path
++          generatedIntro = false;
++          if (const auto maybe = m_Endpoint->MaybeGetAuthInfoForEndpoint(remoteIdent.Addr()))
++            AsyncGenIntro(llarp_buffer_t{maybe->token}, ProtocolType::Auth);
++          else
++          {
++            std::array<byte_t, 64> tmp;
++            llarp_buffer_t buf{tmp};
++            CryptoManager::instance()->randomize(buf);
++            AsyncGenIntro(buf, ProtocolType::Control);
++          }
++        }
++      }
+       if (ReadyToSend())
+       {
+         // if we dont have a cached session key after sending intro we are in a fugged state so
+@@ -443,22 +484,18 @@
+     }
+ 
+     void
+-    OutboundContext::AddReadyHook(std::function<void(OutboundContext*)> hook, llarp_time_t timeout)
++    OutboundContext::AddReadyHook(
++        std::function<void(OutboundContext*)> hook, llarp_time_t /*timeout*/)
+     {
+       if (ReadyToSend())
+       {
+         hook(this);
+         return;
+       }
+-      if (m_ReadyHooks.empty())
+-      {
+-        m_router->loop()->call_later(timeout, [this]() {
+-          LogWarn(Name(), " did not obtain session in time");
+-          for (const auto& hook : m_ReadyHooks)
+-            hook(nullptr);
+-          m_ReadyHooks.clear();
+-        });
+-      }
++      // android (G35): no ready-timeout timer here.  Upstream armed one with a raw `this`, but
++      // IServiceLookup::TimeLeft() returns a negative delay, so it never fired and only leaked.  Do not
++      // "fix" TimeLeft alone: firing would drop hooks that a slow session still needs (OnLookup does
++      // not re-add them).  Callers have their own deadlines.
+       m_ReadyHooks.push_back(hook);
+     }
+ 
+@@ -630,6 +667,7 @@
+     {
+       m_LastInboundTraffic = m_Endpoint->Now();
+       m_GotInboundTraffic = true;
++      m_IntroFrame.reset();  // the remote has our intro
+       if (frame.R)
+       {
+         // handle discard
+--- a/llarp/service/outbound_context.hpp
++++ b/llarp/service/outbound_context.hpp
+@@ -174,6 +174,13 @@
+       bool m_GotInboundTraffic = false;
+       bool generatedIntro = false;
+       bool sentIntro = false;
++      /// Finding G23: when the intro was sent, and how often it was re-sent for want of a reply
++      llarp_time_t m_IntroSentAt = 0s;
++      int m_IntroResends = 0;
++      /// G42: the intro frame as sent and the path it went out on, to re-send exactly that; dropped
++      /// once anything comes back.  Weak: it must not keep a path alive (G34).
++      std::shared_ptr<ProtocolFrame> m_IntroFrame;
++      std::weak_ptr<path::Path> m_IntroPath;
+       std::vector<std::function<void(OutboundContext*)>> m_ReadyHooks;
+       llarp_time_t m_LastIntrosetUpdateAt = 0s;
+       llarp_time_t m_LastKeepAliveAt = 0s;
+--- a/llarp/util/thread/annotations.hpp
++++ b/llarp/util/thread/annotations.hpp
+@@ -1,5 +1,4 @@
+ #pragma once
+-#include <ciso646>
+ 
+ // Clang thread safety analysis macros.  Does nothing under non-clang compilers.
+ 
+--- a/llarp/util/time.cpp
++++ b/llarp/util/time.cpp
+@@ -1,5 +1,6 @@
+ #include "time.hpp"
+ #include <chrono>
++#include <ctime>
+ #include <iomanip>
+ #include "types.hpp"
+ 
+@@ -18,7 +19,21 @@
+ 
+     const static auto started_at_system = Clock_t::now();
+ 
+-    const static auto started_at_steady = std::chrono::steady_clock::now();
++    // android (G36): steady_clock stops while the system is suspended, so after a sleep time_now_ms()
++    // lagged by the sleep's length and everything we sign was stale.  CLOCK_BOOTTIME keeps counting.
++    static Duration_t
++    monotonic_now()
++    {
++#ifdef __linux__
++      timespec ts{};
++      if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0)
++        return std::chrono::duration_cast<Duration_t>(
++            std::chrono::seconds{ts.tv_sec} + std::chrono::nanoseconds{ts.tv_nsec});
++#endif
++      return time_since_epoch<Duration_t>(std::chrono::steady_clock::now());
++    }
++
++    const static auto started_at_monotonic = monotonic_now();
+   }  // namespace
+ 
+   uint64_t
+@@ -31,8 +46,16 @@
+   Duration_t
+   uptime()
+   {
++    return monotonic_now() - started_at_monotonic;
++  }
++
++  Duration_t
++  time_awake_ms()
++  {
++    const static auto started_at_steady = std::chrono::steady_clock::now();
+     return std::chrono::duration_cast<Duration_t>(
+-        std::chrono::steady_clock::now() - started_at_steady);
++               std::chrono::steady_clock::now() - started_at_steady)
++        + time_since_epoch<Duration_t, Clock_t>(started_at_system);
+   }
+ 
+   Duration_t
+--- a/llarp/util/time.hpp
++++ b/llarp/util/time.hpp
+@@ -14,6 +14,11 @@
+   Duration_t
+   time_now_ms();
+ 
++  /// like time_now_ms() but does not advance while the system is suspended (android, G39); for local
++  /// ageing only, never for anything sent to or compared with other nodes
++  Duration_t
++  time_awake_ms();
++
+   /// get the uptime of the process
+   Duration_t
+   uptime();
+--- a/llarp/vpn/linux.hpp
++++ b/llarp/vpn/linux.hpp
+@@ -322,7 +322,7 @@
+         if (not maybe)
+           throw std::runtime_error{"we dont have our own network interface?"};
+ 
+-        const auto gateway = var::visit([](auto&& ip) { return _inet_addr{ip}; }, maybe->getIP());
++        const auto gateway = std::visit([](auto&& ip) { return _inet_addr{ip}; }, maybe->getIP());
+ 
+         const _inet_addr addr{
+             ToNet(net::TruncateV6(range.addr)),
+@@ -344,8 +344,8 @@
+     void
+     Route(int cmd, int flags, net::ipaddr_t ip, net::ipaddr_t gateway)
+     {
+-      auto _ip = var::visit([](auto&& i) { return _inet_addr{i}; }, ip);
+-      auto _gw = var::visit([](auto&& i) { return _inet_addr{i}; }, gateway);
++      auto _ip = std::visit([](auto&& i) { return _inet_addr{i}; }, ip);
++      auto _gw = std::visit([](auto&& i) { return _inet_addr{i}; }, gateway);
+ 
+       Route(cmd, flags, _ip, _gw, GatewayMode::eFirstHop, 0);
+     }
+--- a/llarp/vpn/platform.hpp
++++ b/llarp/vpn/platform.hpp
+@@ -2,7 +2,7 @@
+ 
+ #include <llarp/net/ip_range.hpp>
+ #include <llarp/net/ip_packet.hpp>
+-#include <oxenc/variant.h>
++#include <variant>
+ 
+ #include "i_packet_io.hpp"
+ 

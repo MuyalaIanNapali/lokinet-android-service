@@ -1,0 +1,43 @@
+#!/bin/bash
+# Native (Linux) build of the embedded liblokinet and the test tools.
+#
+#   contrib/host.sh [release|debug|asan|tsan] [extra cmake args...]
+#
+# Build directory: build-host/<variant>.  Tools end up in build-host/<variant>/tools/.
+set -euo pipefail
+
+variant=${1:-release}
+shift || true
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+build="$root/build-host/$variant"
+
+case "$variant" in
+    release) args=(-DCMAKE_BUILD_TYPE=Release) ;;
+    debug)   args=(-DCMAKE_BUILD_TYPE=Debug) ;;
+    asan)    args=(-DCMAKE_BUILD_TYPE=Debug "-DLOKINET_XSAN=address,undefined") ;;
+    tsan)    args=(-DCMAKE_BUILD_TYPE=Debug -DLOKINET_XSAN=thread) ;;
+    *) echo "unknown variant '$variant' (release|debug|asan|tsan)" >&2; exit 64 ;;
+esac
+
+mirror=()
+[ -d "$root/deps-cache" ] && mirror=("-DLOCAL_MIRROR=file://$root/deps-cache")
+
+cmake -S "$root" -B "$build" -G 'Unix Makefiles' \
+    "${args[@]}" \
+    -DBUILD_STATIC_DEPS=ON \
+    -DSTATIC_LINK=ON \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DLOKINET_NATIVE_BUILD=OFF \
+    -DWITH_LTO=OFF \
+    -DLOKINET_BUILD_TOOLS=ON \
+    -DFORCE_OXENC_SUBMODULE=ON \
+    -DFORCE_FMT_SUBMODULE=ON \
+    -DFORCE_SPDLOG_SUBMODULE=ON \
+    -DFORCE_NLOHMANN_SUBMODULE=ON \
+    -DSUBMODULE_CHECK=OFF \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    "${mirror[@]}" \
+    "$@"
+
+cmake --build "$build" -j "${JOBS:-$(nproc)}"

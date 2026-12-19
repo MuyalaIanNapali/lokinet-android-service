@@ -1,0 +1,9 @@
+# ThreadSanitizer suppressions for the host tsan build (contrib/host.sh tsan).
+# Use: TSAN_OPTIONS="suppressions=$PWD/contrib/sanitizer-suppressions.txt"
+#
+# oxenmq passes jobs and messages between its proxy and worker threads over zmq inproc sockets;
+# TSan cannot see that synchronisation, so oxenmq's own job/batch bookkeeping and message
+# serialisation show up as races.  llarp's job hand-off is annotated instead (tsan_handoff in
+# llarp/router/router.cpp), so races in llarp code itself are still reported.
+race:oxenmq::
+race:oxenc::bt_serialize

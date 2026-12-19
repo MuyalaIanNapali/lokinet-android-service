@@ -1,0 +1,9 @@
+# build outputs and caches (rebuild with contrib/host.sh, contrib/android.sh, contrib/build-daemon.sh)
+/build-host/
+/build-android/
+/deps-cache/
+*.debug
+*.so
+*.o
+__pycache__/
+*.pyc

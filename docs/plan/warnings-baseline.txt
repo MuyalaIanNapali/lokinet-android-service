@@ -1,0 +1,16 @@
+# Phase 2.1 baseline (2026-11-24): project-source warnings, host GCC 15 debug with -DWARN_DEPRECATED=ON, full rebuild of llarp/crypto/helper/tools.
+llarp/config/config.cpp:105:9: warning: implicit capture of ‘this’ via ‘[=]’ is deprecated in C++20 [-Wdeprecated]
+llarp/config/config.cpp:1329:9: warning: implicit capture of ‘this’ via ‘[=]’ is deprecated in C++20 [-Wdeprecated]
+llarp/config/config.cpp:848:9: warning: implicit capture of ‘this’ via ‘[=]’ is deprecated in C++20 [-Wdeprecated]
+llarp/config/config.cpp:88:9: warning: implicit capture of ‘this’ via ‘[=]’ is deprecated in C++20 [-Wdeprecated]
+llarp/config/config.cpp:893:9: warning: implicit capture of ‘this’ via ‘[=]’ is deprecated in C++20 [-Wdeprecated]
+llarp/config/config.cpp:907:9: warning: implicit capture of ‘this’ via ‘[=]’ is deprecated in C++20 [-Wdeprecated]
+llarp/dns/message.cpp:196:18: warning: ‘void llarp::huint_t<UInt_t>::ToV6(V6Container&) [with UInt_t = llarp::uint128_t; V6Container = std::vector<unsigned char>]’ is deprecated [-Wdeprecated-declarations]
+llarp/messages/relay_commit.cpp:312:32: warning: unused using-declaration ‘std::placeholders::_1’ [-Wunused-variable]
+llarp/service/endpoint.cpp:1639:13: warning: implicit capture of ‘this’ via ‘[=]’ is deprecated in C++20 [-Wdeprecated]
+
+# Third-party header/system warnings seen in project translation units (host GCC 15 debug, -Wdeprecated-declarations on):
+#   116 external/oxen-encoding/oxenc/variant.h [-Wdeprecated-declarations] (included from llarp)
+#    95 /usr/include/c++/15/ciso646 [-Wcpp] (included from llarp/util/thread/annotations.hpp)
+# NDK r30 clang (arm64-v8a): 1 warning, llarp/quic/tunnel.cpp unused lambda capture 'error_handler'.
+# Release-only (FORTIFY): helper/lokinet_helper.cpp ignored write() results x5 [-Wunused-result].
