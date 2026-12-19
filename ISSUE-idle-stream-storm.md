@@ -2,7 +2,7 @@
 
 Found 2026-11-25 with helper 14:56 and daemon 14:54, while testing the app on a Galaxy A35 and then without
 The app on the laptop. Nothing in this tree was changed; this file is the only thing added.
-Status: **A fixed 2026-11-26 (finding G46); B fixed 2026-11-26 (per-destination lock in the helper, test `tools/helper-concurrent.py`); C not investigated (see `progress.md`: G44/G45 and the Wi-Fi throttling cover similar symptoms).**
+Status: **A fixed 2026-11-26 (finding G46); B fixed 2026-11-26 (per-destination lock in the helper, test `tools/helper-concurrent.py`); C not investigated (see `progress.md`: G44/G45 and the Wi-Fi throttling cover similar symptoms).** **D (2026-12-19) open: tunnel drops with the peer silent, on phones, with no network change.**
 
 ## A. An idle open stream floods the network (blocker)
 
@@ -45,6 +45,110 @@ The server daemon lost nearly all its paths at 17:31-17:42, 18:09-18:13 and 18:5
 publish intro set because we only have 1 paths, but need 2"). The laptop's network was poor for part of
 that time (its default route was the phone's USB tethering, on the phone's Wi-Fi), so this may be the
 network, or A's load, and not a defect. The laptop's memory also ran low at 18:56 UTC.
+
+## D. The tunnel drops ("peer silent") every few minutes on phones (2026-12-19; cause found 2026-12-20, fix planned)
+
+Found in the app's session with the 18:20 helpers (tree e7ef374, protocol 0.9.16-android.1, default 2 client
+hops) and daemon 0dfcf5c60676 on the app's dev SNApp (2 hops), on two phones on the same home Wi-Fi:
+Redmi Note 8 and Infinix X688B, both Android 11. Each ran the app's debug build:
+one helper, one tunnel to the SNApp's port 80, carrying the app's WebSocket (heartbeat every 30 s) and its
+HTTP requests. Nothing in this tree was changed.
+
+The helper's log said the connection was lost with the peer silent (the `Connection::idle_expired` path,
+see `progress.md` around the redial notes), the app's WebSocket dropped, and the helper redialled. Seen at:
+
+| Time (local, UTC+3) | Phone | Network change before it? |
+|---|---|---|
+| 21:14:11 | Infinix | yes: Wi-Fi off for 20 s, back 4 s earlier (`network_changed` sent; expected) |
+| 21:20:50 | Infinix | **no** |
+| 21:23 | Redmi | **no** |
+| 21:42-21:57 | both | none in 15 idle minutes (the Infinix's whole Wi-Fi averaged 4.3 kB/s) |
+
+Effect on the app: a request in flight during the drop failed. A retry 5-6 s later went through, so the redial
+is quick. The app now queues and retries its sends, so users no longer see this; the drops still cost a
+WebSocket reconnect and delay messages.
+
+Not known: why the peer went silent. Both phones were on mains power with the screen mostly on and the app
+in the foreground; the Redmi was also running the Lokinet session's sleep test (`/data/local/tmp/sleeptest`)
+at the time. The logcat buffer had rotated before the log was saved, so there is no helper log around the
+two unexplained drops. The host WebSocket soak in `progress.md` (300 s idle, no disconnect) did not show
+this, so it may need a phone, the 2-hop default, or longer than 300 s.
+
+To reproduce: the app's debug build on a phone, or a WebSocket held through a phone helper with a heartbeat
+every 30 s, for 20-30 min, with `logcat -G 8M` set first so the helper's log is kept.
+
+Also seen, likely related, not investigated: a two-phone group **video** call through the SNApp's TURN relay
+connected and ran without an ICE drop for about 2 minutes, but both phones showed the app's "Poor connection"
+indicator throughout (a voice call earlier did not). G52's notes cover loss on sustained UDP streams; this
+was after the G52 fix.
+
+
+### Investigation (2026-12-20)
+
+**Cause: the client was sending to an intro whose path the SNApp had already thrown away.** The dev
+SNApp's log (warning level, UTC) shows it, for both unexplained drops:
+
+| UTC (local −3 h) | SNApp |
+|---|---|
+| 18:18:19 | its path RX `9c1a4064…` fails the liveness check ("waited for 30.062s and path looks dead"); 15 s later (`PathReanimationTimeout` = 45 s after the last receive) the path is deleted |
+| 18:20:20 – 18:20:49 | client packets arrive on that path id; every one is dropped ("no path for downstream message id=9c1a4064…", 17 times) |
+| 18:20:50 | the Infinix's drop: 30 s of silence = the client's QUIC idle timeout |
+| 18:24:38 – 18:25:14 | the same again on the same dead id (20 drops): the Redmi's drop |
+
+It is the only dead path that ever received client traffic on the dev SNApp (37 drops, all in these two
+windows). The chain:
+
+1. A SNApp path fails its liveness check (no latency reply for 30 s). That is routine: 5–21 an hour on the
+   dev SNApp and 4–14 an hour on the test SNApp yesterday, at scattered times (relay flakiness, not an
+   outage). The SNApp deletes the path 15 s later.
+2. The relay at the far end still holds its half of the path (transit hops live 20 min), and the intro on it
+   stays in the introset that clients have cached (clients refresh it every 10 min; the intro is valid
+   until the path's expiry).
+3. A client moves onto that intro (G52 rotates to an intro on another relay every ~5 min and prefers the
+   newest, so it can land on one the SNApp has just abandoned). Its packets reach the SNApp and are
+   dropped, silently.
+4. The client only gives up on an intro after `sendTimeout` = 10 s + 30 s = **40 s** with nothing
+   inbound. The QUIC idle timeout (**30 s**) fires first: "peer silent", the tunnel drops the session and
+   redials (5–6 s), and the app's WebSocket and any request in flight fail.
+
+It fits the issue's observations: drops while the app was active, none in a 15-minute stretch, and two
+phones hit minutes apart on the same intro. G52 likely makes it more frequent (more intro changes per
+session), but upstream's order could land on a dead intro too.
+
+Reproduction attempt: `tools/tunnel-hold.py` (the app's pattern: one tunnel, a WebSocket with a 30 s
+heartbeat, short requests every 5–60 s) for 30 min on the Redmi and on the laptop against the test SNApp,
+plus the app itself on both phones for 70 min: **no drop** (59/59 heartbeats, 50+ requests each). That is
+expected: it needs a SNApp path death followed by a client choosing that intro within its remaining life.
+
+### Fix plan
+
+1. **SNApp (daemon), the main fix: keep a timed-out path until its normal expiry.** Today a path that fails
+   the liveness check is deleted 45 s after its last receive. Keep it (state `timeout`, not used for
+   sending, not in the introset) until its 20-min lifetime ends; if traffic arrives on it, it reanimates
+   (upstream already has a "reanimated" state change; check that receiving actually moves it back to
+   `established`, and add that if not). Cost: a few dead path objects in memory.
+2. **Client (library): give up on a silent intro well before the QUIC idle timeout.** When we have sent
+   since the last inbound packet and nothing has come back for 15 s, mark the intro bad and shift to
+   another one (`MarkCurrentIntroBad` + `ShiftIntroduction`), keeping the convo tag so the QUIC connection
+   survives. A healthy session always answers within ~11 s because the QUIC keep-alive pings every 10 s.
+   Covers any intro that goes dark (relay drop, SNApp path loss), not only this case; the cost is a
+   15–20 s stall instead of a drop.
+3. **Logs:** say which check closed a QUIC connection (idle timeout vs. liveness probe) at warning level, so
+   the next report is unambiguous. Today both end in the same "peer silent" line.
+
+**Tests:**
+- A deterministic reproduction: a test-only daemon switch that makes the SNApp drop one of its intro paths
+  locally without telling the relay (exactly step 1), with a client held on that intro by
+  `tunnel-hold.py`. Run it A/B: without the fixes (expected: drop after 30 s), with fix 1 (no drop: path
+  reanimates), with fix 2 only (no drop: 15–20 s stall).
+- The usual regression: e2e, outage, phone e2e, ASan freeze, WebSocket, concurrency.
+- A 1–2 h run of the app on both phones against the dev SNApp after deploying, checking the SNApp log for
+  "no path for downstream message".
+- Fix 1 needs the daemon redeployed on the SNApp; fix 2 needs the helpers. They work independently, so
+  either side alone helps.
+
+**Related, not covered:** the "Poor connection" indicator during the video call. Packets lost on a dead
+intro would look like that, so re-check it after the fixes with a call-rate UDP trace through the dev SNApp.
 
 ## Reproduction script
 
