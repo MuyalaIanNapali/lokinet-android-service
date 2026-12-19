@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "outbound_context.hpp"
 
 #include <llarp/router/abstractrouter.hpp>
@@ -571,6 +572,36 @@ namespace llarp
         std::shuffle(intros.begin(), intros.end(), CSRNG{});
       }
 
+      // android (G52): prefer the newest usable intro on a *different* relay.  Upstream first took a
+      // newer intro on the same relay, so a relay that drops much of the data (while still passing
+      // latency tests) kept a session for as long as the remote kept building paths to it (seen:
+      // ~64 % loss for 11 min).  Moving on at each rotation caps that to one rotation (~5 min).
+      // LOKINET_INTRO_ROTATE=0 restores the old order.
+      static const bool rotate = [] {
+        const char* e = std::getenv("LOKINET_INTRO_ROTATE");
+        return not(e and e[0] == '0');
+      }();
+      if (rotate and not remoteIntro.router.IsZero())
+      {
+        const Introduction* best = nullptr;
+        for (const auto& intro : intros)
+        {
+          if (intro.router == remoteIntro.router or intro.ExpiresSoon(now))
+            continue;
+          if (m_Endpoint->SnodeBlacklist().count(intro.router))
+            continue;
+          if (not best or intro.expiresAt > best->expiresAt)
+            best = &intro;
+        }
+        if (best)
+        {
+          m_Endpoint->EnsureRouterIsKnown(best->router);
+          shifted = best->router != m_NextIntro.router;
+          m_NextIntro = *best;
+          success = true;
+        }
+      }
+
       // to find a intro on the same router as before that is newer
       for (const auto& intro : intros)
       {
@@ -578,7 +609,7 @@ namespace llarp
           continue;
         if (m_Endpoint->SnodeBlacklist().count(intro.router))
           continue;
-        if (remoteIntro.router == intro.router)
+        if (not success and remoteIntro.router == intro.router)
         {
           if (intro.expiresAt > m_NextIntro.expiresAt)
           {

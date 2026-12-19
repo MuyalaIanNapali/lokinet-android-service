@@ -189,14 +189,14 @@ namespace llarp
           ManualRebuild(1);
         return;
       }
+      if (not m_PublishIntroSet)
+        return;  // android (G47/R12): not reachable: keep our introset local, don't publish it
       auto maybe = m_Identity.EncryptAndSignIntroSet(introSet(), now);
       if (not maybe)
       {
         LogWarn("failed to generate introset for endpoint ", Name());
         return;
       }
-      if (not m_PublishIntroSet)
-        return;  // android (G47/R12): not reachable: keep our introset local, don't publish it
       if (PublishIntroSet(*maybe, Router()))
       {
         LogInfo("(re)publishing introset for endpoint ", Name());
@@ -829,7 +829,14 @@ namespace llarp
     Endpoint::ShouldPublishDescriptors(llarp_time_t now) const
     {
       if (not m_PublishIntroSet)
-        return false;
+      {
+        // android (G47/R12): not published, but the local introset is still kept fresh: readiness
+        // (IsReady) needs its intros.  RegenAndPublishIntroSet stops before signing/publishing.
+        const bool stale = introSet().intros.empty()
+            or introSet().HasStaleIntros(now, path::intro_stale_threshold);
+        return now >= m_LastIntrosetRegenAttempt
+            + (stale ? IntrosetPublishRetryCooldown : IntrosetPublishInterval);
+      }
 
       // android (G45): the last attempt got no confirmation at all within its timeout.  This happens
       // when paths die at once (network change): the republish on each path death goes out over

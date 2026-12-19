@@ -1,6 +1,6 @@
 # base: 72902c93af89b8b0eedb698318a8ec9237fa46a1
-# generated: 2026-12-19T10:32:09Z
-# sha256: 7f8aaf901efe1675e9953adc9ad45dfcd5800b194427e239c9c83222cc052b87
+# generated: 2026-12-19T13:23:44Z
+# sha256: 924d68e951ccb0685def968834186a5ff09444445538e8e128dc73341ab644f2
 M external/ngtcp2/lib/ngtcp2_conn.c
 M include/lokinet/lokinet_context.h
 M include/lokinet/lokinet_udp.h

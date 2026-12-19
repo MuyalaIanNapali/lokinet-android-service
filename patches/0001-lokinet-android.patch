@@ -728,7 +728,7 @@
    int EXPORT
    lokinet_add_bootstrap_rc(const char* data, size_t datalen, struct lokinet_context* ctx)
    {
-@@ -538,15 +670,50 @@
+@@ -538,15 +670,52 @@
      if (not ctx)
        return -1;
      auto lock = ctx->acquire();
@@ -746,12 +746,14 @@
 +      const char* iw = std::getenv("LOKINET_INLINE_WORK");
 +      ctx->config->router.m_inlineWork = not(iw and iw[0] == '0');
 +    }
-+    // android (G47/R12): whether this client publishes its own introset (needed only if others
-+    // must find it by address). Default: publish, as before; LOKINET_PUBLISH_INTROSET=0 turns it
-+    // off (being tested: server pushes to an idle client must still arrive).
++    // android (G47/R12): a client does not publish its own introset by default: its address is
++    // ephemeral and nobody looks it up; the server answers over the reply paths carried in our
++    // messages (tested: 30/30 server pushes to an idle, unpublished client over 30 min, across its
++    // path rotations).  Saves ~1 publish a minute plus one per path death.
++    // LOKINET_PUBLISH_INTROSET=1 publishes (for a client that must be reachable by address).
 +    {
 +      const char* pi = std::getenv("LOKINET_PUBLISH_INTROSET");
-+      ctx->config->network.m_reachable = not(pi and pi[0] == '0');
++      ctx->config->network.m_reachable = pi and pi[0] == '1';
 +    }
 +    // Finding G31: the caller used to poll ctx->impl->IsUp() while this thread was still
 +    // assigning ctx->impl->router in Setup() (a data race on the router pointer).  Instead the
@@ -781,7 +783,7 @@
  #ifdef SIG_PIPE
          signal(SIG_PIPE, SIGIGN);
  #endif
-@@ -554,17 +721,12 @@
+@@ -554,17 +723,12 @@
        }
        catch (std::exception& ex)
        {
@@ -802,7 +804,7 @@
    }
  
    int EXPORT
-@@ -573,11 +735,16 @@
+@@ -573,11 +737,16 @@
      if (ctx == nullptr)
        return -3;
      auto lock = ctx->acquire();
@@ -823,7 +825,7 @@
    }
  
    int EXPORT
-@@ -585,20 +752,30 @@
+@@ -585,20 +754,30 @@
    {
      if (ctx == nullptr)
        return -1;
@@ -864,7 +866,7 @@
    }
  
    void EXPORT
-@@ -671,6 +848,21 @@
+@@ -671,6 +850,21 @@
          stream_error(result, EINVAL);
          return;
        }
@@ -886,7 +888,7 @@
        auto call = [&promise,
                     ctx,
                     result,
-@@ -703,7 +895,7 @@
+@@ -703,7 +897,7 @@
          }
          catch (std::exception& ex)
          {
@@ -895,7 +897,7 @@
            stream_error(result, ECANCELED);
          }
          catch (int err)
-@@ -746,8 +938,10 @@
+@@ -746,8 +940,10 @@
    int EXPORT
    lokinet_inbound_stream(uint16_t port, struct lokinet_context* ctx)
    {
@@ -908,7 +910,7 @@
    }
  
    int EXPORT
-@@ -1012,17 +1206,38 @@
+@@ -1012,17 +1208,38 @@
            }
          }
        }
@@ -954,7 +956,7 @@
        {
          void* flow_data{nullptr};
          int flow_timeoutseconds{};
-@@ -1048,6 +1263,7 @@
+@@ -1048,6 +1265,7 @@
    {
      llarp::log::clear_sinks();
      llarp::log::add_sink(std::make_shared<llarp::logging::CallbackSink_mt>(func, sync, user));
@@ -3049,15 +3051,15 @@
        return m_state->Configure(conf);
      }
  
-@@ -168,6 +195,8 @@
-         LogWarn("failed to generate introset for endpoint ", Name());
+@@ -162,6 +189,8 @@
+           ManualRebuild(1);
          return;
        }
 +      if (not m_PublishIntroSet)
 +        return;  // android (G47/R12): not reachable: keep our introset local, don't publish it
-       if (PublishIntroSet(*maybe, Router()))
+       auto maybe = m_Identity.EncryptAndSignIntroSet(introSet(), now);
+       if (not maybe)
        {
-         LogInfo("(re)publishing introset for endpoint ", Name());
 @@ -335,6 +364,9 @@
        }
        // decay introset lookup filter
@@ -3096,10 +3098,20 @@
      Endpoint::PutCachedSessionKeyFor(const ConvoTag& tag, const SharedSecret& k)
      {
        auto itr = Sessions().find(tag);
-@@ -778,6 +831,16 @@
+@@ -776,7 +829,24 @@
+     Endpoint::ShouldPublishDescriptors(llarp_time_t now) const
+     {
        if (not m_PublishIntroSet)
-         return false;
- 
+-        return false;
++      {
++        // android (G47/R12): not published, but the local introset is still kept fresh: readiness
++        // (IsReady) needs its intros.  RegenAndPublishIntroSet stops before signing/publishing.
++        const bool stale = introSet().intros.empty()
++            or introSet().HasStaleIntros(now, path::intro_stale_threshold);
++        return now >= m_LastIntrosetRegenAttempt
++            + (stale ? IntrosetPublishRetryCooldown : IntrosetPublishInterval);
++      }
++
 +      // android (G45): the last attempt got no confirmation at all within its timeout.  This happens
 +      // when paths die at once (network change): the republish on each path death goes out over
 +      // paths that are dead too.  Without this the next attempt waited IntrosetPublishInterval
@@ -3109,11 +3121,10 @@
 +          and now >= m_state->m_LastPublishAttempt + PublishIntrosetTimeout
 +          and now >= m_LastIntrosetRegenAttempt + IntrosetPublishRetryCooldown)
 +        return true;
-+
+ 
        const auto lastEventAt = std::max(m_state->m_LastPublishAttempt, m_state->m_LastPublish);
        const auto next_pub = lastEventAt
-           + (m_state->m_IntroSet.HasStaleIntros(now, path::intro_stale_threshold)
-@@ -1011,7 +1074,7 @@
+@@ -1011,7 +1081,7 @@
        auto maybeInvalidateCache = [handler, &cache, name](auto result) {
          if (result)
          {
@@ -3122,7 +3133,7 @@
                [&result, &cache, name](auto&& value) {
                  if (value.IsZero())
                  {
-@@ -1312,6 +1375,27 @@
+@@ -1312,6 +1382,27 @@
      }
  
      void
@@ -3150,7 +3161,7 @@
      Endpoint::ResetConvoTag(ConvoTag tag, path::Path_ptr p, PathID_t from)
      {
        // send reset convo tag message
-@@ -1347,8 +1431,20 @@
+@@ -1347,8 +1438,20 @@
        }
        if (not frame.AsyncDecryptAndVerify(Router()->loop(), p, m_Identity, this))
        {
@@ -3171,7 +3182,7 @@
        return true;
      }
  
-@@ -1577,7 +1673,7 @@
+@@ -1577,7 +1680,7 @@
  
          auto session = std::make_shared<exit::SNodeSession>(
              snode,
@@ -3180,7 +3191,7 @@
                net::IPPacket pkt;
                if (not pkt.Load(buf))
                  return false;
-@@ -1742,6 +1838,15 @@
+@@ -1742,6 +1845,15 @@
        {
          llarp_time_t rtt = 30s;
          std::optional<ConvoTag> ret = std::nullopt;
@@ -3196,7 +3207,7 @@
          for (const auto& [tag, session] : Sessions())
          {
            if (tag.IsZero())
-@@ -1752,6 +1857,8 @@
+@@ -1752,6 +1864,8 @@
              {
                return tag;
              }
@@ -3205,7 +3216,7 @@
              if (session.inbound)
              {
                auto path = GetPathByRouter(session.replyIntro.router);
-@@ -1935,8 +2042,10 @@
+@@ -1935,8 +2049,10 @@
            f.S = m->seqno;
            f.F = p->intro.pathID;
            transfer->P = replyIntro.pathID;
@@ -3218,7 +3229,7 @@
              {
                LogError("failed to encrypt and sign for sessionn T=", transfer->T.T);
                return;
-@@ -2006,7 +2115,7 @@
+@@ -2006,7 +2122,7 @@
      Endpoint::SendToOrQueue(
          const std::variant<Address, RouterID>& addr, const llarp_buffer_t& data, ProtocolType t)
      {
@@ -3297,7 +3308,12 @@
  {
 --- a/llarp/service/outbound_context.cpp
 +++ b/llarp/service/outbound_context.cpp
-@@ -255,10 +255,15 @@
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "outbound_context.hpp"
+ 
+ #include <llarp/router/abstractrouter.hpp>
+@@ -255,10 +256,15 @@
            t);
  
        ex->hook = [self = shared_from_this(), path](auto frame) {
@@ -3314,7 +3330,7 @@
        };
  
        ex->msg.PutBuffer(payload);
-@@ -348,6 +353,42 @@
+@@ -348,6 +354,42 @@
        {
          SwapIntros();
        }
@@ -3357,7 +3373,7 @@
        if (ReadyToSend())
        {
          // if we dont have a cached session key after sending intro we are in a fugged state so
-@@ -443,22 +484,18 @@
+@@ -443,22 +485,18 @@
      }
  
      void
@@ -3386,7 +3402,53 @@
        m_ReadyHooks.push_back(hook);
      }
  
-@@ -630,6 +667,7 @@
+@@ -534,6 +572,36 @@
+         std::shuffle(intros.begin(), intros.end(), CSRNG{});
+       }
+ 
++      // android (G52): prefer the newest usable intro on a *different* relay.  Upstream first took a
++      // newer intro on the same relay, so a relay that drops much of the data (while still passing
++      // latency tests) kept a session for as long as the remote kept building paths to it (seen:
++      // ~64 % loss for 11 min).  Moving on at each rotation caps that to one rotation (~5 min).
++      // LOKINET_INTRO_ROTATE=0 restores the old order.
++      static const bool rotate = [] {
++        const char* e = std::getenv("LOKINET_INTRO_ROTATE");
++        return not(e and e[0] == '0');
++      }();
++      if (rotate and not remoteIntro.router.IsZero())
++      {
++        const Introduction* best = nullptr;
++        for (const auto& intro : intros)
++        {
++          if (intro.router == remoteIntro.router or intro.ExpiresSoon(now))
++            continue;
++          if (m_Endpoint->SnodeBlacklist().count(intro.router))
++            continue;
++          if (not best or intro.expiresAt > best->expiresAt)
++            best = &intro;
++        }
++        if (best)
++        {
++          m_Endpoint->EnsureRouterIsKnown(best->router);
++          shifted = best->router != m_NextIntro.router;
++          m_NextIntro = *best;
++          success = true;
++        }
++      }
++
+       // to find a intro on the same router as before that is newer
+       for (const auto& intro : intros)
+       {
+@@ -541,7 +609,7 @@
+           continue;
+         if (m_Endpoint->SnodeBlacklist().count(intro.router))
+           continue;
+-        if (remoteIntro.router == intro.router)
++        if (not success and remoteIntro.router == intro.router)
+         {
+           if (intro.expiresAt > m_NextIntro.expiresAt)
+           {
+@@ -630,6 +698,7 @@
      {
        m_LastInboundTraffic = m_Endpoint->Now();
        m_GotInboundTraffic = true;

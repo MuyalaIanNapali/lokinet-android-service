@@ -682,12 +682,14 @@ extern "C"
       const char* iw = std::getenv("LOKINET_INLINE_WORK");
       ctx->config->router.m_inlineWork = not(iw and iw[0] == '0');
     }
-    // android (G47/R12): whether this client publishes its own introset (needed only if others
-    // must find it by address). Default: publish, as before; LOKINET_PUBLISH_INTROSET=0 turns it
-    // off (being tested: server pushes to an idle client must still arrive).
+    // android (G47/R12): a client does not publish its own introset by default: its address is
+    // ephemeral and nobody looks it up; the server answers over the reply paths carried in our
+    // messages (tested: 30/30 server pushes to an idle, unpublished client over 30 min, across its
+    // path rotations).  Saves ~1 publish a minute plus one per path death.
+    // LOKINET_PUBLISH_INTROSET=1 publishes (for a client that must be reachable by address).
     {
       const char* pi = std::getenv("LOKINET_PUBLISH_INTROSET");
-      ctx->config->network.m_reachable = not(pi and pi[0] == '0');
+      ctx->config->network.m_reachable = pi and pi[0] == '1';
     }
     // Finding G31: the caller used to poll ctx->impl->IsUp() while this thread was still
     // assigning ctx->impl->router in Setup() (a data race on the router pointer).  Instead the
