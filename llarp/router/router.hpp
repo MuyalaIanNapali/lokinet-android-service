@@ -291,6 +291,8 @@ namespace llarp
     // ~10 s later than before.
     mutable std::atomic<std::chrono::steady_clock::time_point> _aliveProbeAt{};
 
+    bool m_inlineWork = false;  // android (G48): RouterConfig::m_inlineWork
+
     bool
     LooksAlive() const override
     {

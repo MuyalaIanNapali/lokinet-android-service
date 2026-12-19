@@ -198,7 +198,18 @@
              m_UniqueHopsNetmaskSize = arg;
 --- a/llarp/config/config.hpp
 +++ b/llarp/config/config.hpp
-@@ -114,6 +114,9 @@
+@@ -66,6 +66,10 @@
+     bool m_blockBogons = false;
+ 
+     int m_workerThreads = -1;
++
++    /// android (G48): run Router::QueueWork jobs on the event loop (call_soon) instead of the
++    /// oxenmq worker pool.  Set by the embedded library (clients); daemons keep the pool.
++    bool m_inlineWork = false;
+     int m_numNetThreads = -1;
+ 
+     size_t m_JobQueueSize = 0;
+@@ -114,6 +118,9 @@
  
      std::optional<fs::path> m_keyfile;
      std::string m_endpointType;
@@ -208,7 +219,7 @@
      bool m_reachable = false;
      std::optional<int> m_Hops;
      std::optional<int> m_Paths;
-@@ -219,6 +222,10 @@
+@@ -219,6 +226,10 @@
      log::Type m_logType = log::Type::Print;
      log::Level m_logLevel = log::Level::off;
      std::string m_logFile;
@@ -519,7 +530,8 @@
    void
 --- a/llarp/lokinet_shared.cpp
 +++ b/llarp/lokinet_shared.cpp
-@@ -1,4 +1,7 @@
+@@ -1,4 +1,8 @@
++#include <cstdlib>
  #include <lokinet.h>
 +#include <atomic>
 +#include <fstream>
@@ -527,7 +539,7 @@
  #include <llarp.hpp>
  #include <llarp/config/config.hpp>
  #include <llarp/crypto/crypto_libsodium.hpp>
-@@ -15,6 +18,8 @@
+@@ -15,6 +19,8 @@
  #include <oxenc/base32z.h>
  
  #include <mutex>
@@ -536,7 +548,7 @@
  #include <memory>
  #include <chrono>
  #include <stdexcept>
-@@ -29,9 +34,15 @@
+@@ -29,9 +35,15 @@
    {
      using llarp::Context::Context;
  
@@ -552,7 +564,7 @@
        return std::make_shared<llarp::NodeDB>();
      }
    };
-@@ -168,7 +179,7 @@
+@@ -168,7 +180,7 @@
        }
        lokinet_udp_flowinfo flow_addr{};
        // set flow remote address
@@ -561,7 +573,7 @@
  
        std::copy_n(
            addrstr.data(),
-@@ -302,6 +313,27 @@
+@@ -302,6 +314,27 @@
      return std::unique_lock{m_access};
    }
  
@@ -589,7 +601,7 @@
    [[nodiscard]] auto
    endpoint(std::string name = "default") const
    {
-@@ -368,11 +400,14 @@
+@@ -368,11 +401,14 @@
    accept_port(const char* remote, uint16_t port, void* ptr)
    {
      (void)remote;
@@ -606,7 +618,7 @@
    }
  
    std::optional<lokinet_srv_record>
-@@ -450,6 +485,8 @@
+@@ -450,6 +486,8 @@
    }
  
    static auto last_log_set = llarp::log::Level::info;
@@ -615,7 +627,7 @@
  
    int EXPORT
    lokinet_log_level(const char* level)
-@@ -480,6 +517,100 @@
+@@ -480,6 +518,100 @@
      return strdup(addrStr.c_str());
    }
  
@@ -716,7 +728,7 @@
    int EXPORT
    lokinet_add_bootstrap_rc(const char* data, size_t datalen, struct lokinet_context* ctx)
    {
-@@ -538,15 +669,35 @@
+@@ -538,15 +670,43 @@
      if (not ctx)
        return -1;
      auto lock = ctx->acquire();
@@ -726,6 +738,14 @@
      ctx->config->logging.m_logLevel = last_log_set;
 -    ctx->runner = std::make_unique<std::thread>([ctx]() {
 +    ctx->config->logging.m_keepSinks = app_logger_installed.load();
++    // android (G48): a client's per-packet crypto jobs are small; handing each to an oxenmq
++    // worker (zmq inproc message, eventfd writes, polls, thread switches) cost more than the
++    // crypto itself on a phone (Redmi Note 8 at call rate: ~91 % of a core, 40 % of it in the
++    // kernel).  Run them on the loop instead.  LOKINET_INLINE_WORK=0 restores the worker pool.
++    {
++      const char* iw = std::getenv("LOKINET_INLINE_WORK");
++      ctx->config->router.m_inlineWork = not(iw and iw[0] == '0');
++    }
 +    // Finding G31: the caller used to poll ctx->impl->IsUp() while this thread was still
 +    // assigning ctx->impl->router in Setup() (a data race on the router pointer).  Instead the
 +    // runner signals once the loop is actually running (call_soon only runs inside the loop,
@@ -754,7 +774,7 @@
  #ifdef SIG_PIPE
          signal(SIG_PIPE, SIGIGN);
  #endif
-@@ -554,17 +705,12 @@
+@@ -554,17 +714,12 @@
        }
        catch (std::exception& ex)
        {
@@ -775,7 +795,7 @@
    }
  
    int EXPORT
-@@ -573,11 +719,16 @@
+@@ -573,11 +728,16 @@
      if (ctx == nullptr)
        return -3;
      auto lock = ctx->acquire();
@@ -796,7 +816,7 @@
    }
  
    int EXPORT
-@@ -585,20 +736,30 @@
+@@ -585,20 +745,30 @@
    {
      if (ctx == nullptr)
        return -1;
@@ -837,7 +857,7 @@
    }
  
    void EXPORT
-@@ -671,6 +832,21 @@
+@@ -671,6 +841,21 @@
          stream_error(result, EINVAL);
          return;
        }
@@ -859,7 +879,7 @@
        auto call = [&promise,
                     ctx,
                     result,
-@@ -703,7 +879,7 @@
+@@ -703,7 +888,7 @@
          }
          catch (std::exception& ex)
          {
@@ -868,7 +888,7 @@
            stream_error(result, ECANCELED);
          }
          catch (int err)
-@@ -746,8 +922,10 @@
+@@ -746,8 +931,10 @@
    int EXPORT
    lokinet_inbound_stream(uint16_t port, struct lokinet_context* ctx)
    {
@@ -881,7 +901,7 @@
    }
  
    int EXPORT
-@@ -1012,17 +1190,38 @@
+@@ -1012,17 +1199,38 @@
            }
          }
        }
@@ -927,7 +947,7 @@
        {
          void* flow_data{nullptr};
          int flow_timeoutseconds{};
-@@ -1048,6 +1247,7 @@
+@@ -1048,6 +1256,7 @@
    {
      llarp::log::clear_sinks();
      llarp::log::add_sink(std::make_shared<llarp::logging::CallbackSink_mt>(func, sync, user));
@@ -2675,7 +2695,17 @@
  
      enableRPCServer = conf.api.m_enableRPCServer;
  
-@@ -664,9 +677,9 @@
+@@ -439,6 +452,9 @@
+ 
+     if (conf.router.m_workerThreads > 0)
+       m_lmq->set_general_threads(conf.router.m_workerThreads);
++    m_inlineWork = conf.router.m_inlineWork;
++    if (m_inlineWork)
++      LogInfo("running crypto jobs on the event loop (inline work)");
+ 
+     log::debug(logcat, "Starting OMQ server");
+     m_lmq->start();
+@@ -664,9 +680,9 @@
      ident_keyfile = m_keyManager->m_idKeyPath;
  
      if (auto maybe_ip = conf.links.PublicAddress)
@@ -2687,7 +2717,7 @@
  
      if (_ourAddress)
      {
-@@ -1063,12 +1076,38 @@
+@@ -1063,12 +1079,38 @@
      _linkManager.CheckPersistingSessions(now);
  
      size_t connected = NumberOfConnectedRouters();
@@ -2729,7 +2759,7 @@
      const auto timepoint_now = Clock_t::now();
      if (timepoint_now >= m_NextExploreAt and not decom)
      {
-@@ -1109,11 +1148,50 @@
+@@ -1109,11 +1151,50 @@
  
      // if we need more sessions to routers and we are not a service node kicked from the network or
      // we are a client we shall connect out to others
@@ -2781,7 +2811,7 @@
      }
  
      _hiddenServiceContext.Tick(now);
-@@ -1164,6 +1242,7 @@
+@@ -1164,6 +1245,7 @@
      paths.ExpirePaths(now);
      // update tick timestamp
      _lastTick = llarp::time_now_ms();
@@ -2789,7 +2819,7 @@
    }
  
    bool
-@@ -1305,8 +1384,8 @@
+@@ -1305,8 +1387,8 @@
            const auto ai_ip = ai.IP();
            const auto override_ip = _ourAddress->getIP();
  
@@ -2800,7 +2830,7 @@
  
            if ((not Net().IsBogonIP(ai_ip)) and (not Net().IsBogonIP(override_ip))
                and ai_ip != override_ip)
-@@ -1317,7 +1396,7 @@
+@@ -1317,7 +1399,7 @@
            ai.fromSockAddr(*_ourAddress);
          }
          if (RouterContact::BlockBogons && Net().IsBogon(ai.ip))
@@ -2809,7 +2839,7 @@
                [](auto&& ip) {
                  return "cannot use " + ip.ToString()
                      + " as a public ip as it is in a non routable ip range";
-@@ -1648,16 +1727,53 @@
+@@ -1648,16 +1730,59 @@
      return true;
    }
  
@@ -2854,6 +2884,12 @@
    Router::QueueWork(std::function<void(void)> func)
    {
 -    m_lmq->job(std::move(func));
++    // android (G48): see RouterConfig::m_inlineWork
++    if (m_inlineWork and _loop)
++    {
++      _loop->call_soon(std::move(func));
++      return;
++    }
 +    m_lmq->job(tsan_handoff(std::move(func)));
    }
  
@@ -2889,7 +2925,7 @@
      std::function<void(void)> _onDown;
  
      void
-@@ -275,11 +283,35 @@
+@@ -275,11 +283,37 @@
        _onDown = hook;
      }
  
@@ -2900,6 +2936,8 @@
 +    // probe has not run 10 s after it was posted do we report a deadlock.  A real hang still aborts,
 +    // ~10 s later than before.
 +    mutable std::atomic<std::chrono::steady_clock::time_point> _aliveProbeAt{};
++
++    bool m_inlineWork = false;  // android (G48): RouterConfig::m_inlineWork
 +
      bool
      LooksAlive() const override
@@ -2927,7 +2965,7 @@
      }
  
      /// bootstrap RCs
-@@ -571,6 +603,10 @@
+@@ -571,6 +605,10 @@
  
      llarp_time_t m_LastStatsReport = 0s;
      llarp_time_t m_NextDecommissionWarn = time_now_ms() + DECOMM_WARNING_STARTUP_DELAY;

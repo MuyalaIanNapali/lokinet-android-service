@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <lokinet.h>
 #include <atomic>
 #include <fstream>
@@ -673,6 +674,14 @@ extern "C"
     ctx->config->router.m_netId = llarp::NetID::DefaultValue().ToString();
     ctx->config->logging.m_logLevel = last_log_set;
     ctx->config->logging.m_keepSinks = app_logger_installed.load();
+    // android (G48): a client's per-packet crypto jobs are small; handing each to an oxenmq
+    // worker (zmq inproc message, eventfd writes, polls, thread switches) cost more than the
+    // crypto itself on a phone (Redmi Note 8 at call rate: ~91 % of a core, 40 % of it in the
+    // kernel).  Run them on the loop instead.  LOKINET_INLINE_WORK=0 restores the worker pool.
+    {
+      const char* iw = std::getenv("LOKINET_INLINE_WORK");
+      ctx->config->router.m_inlineWork = not(iw and iw[0] == '0');
+    }
     // Finding G31: the caller used to poll ctx->impl->IsUp() while this thread was still
     // assigning ctx->impl->router in Setup() (a data race on the router pointer).  Instead the
     // runner signals once the loop is actually running (call_soon only runs inside the loop,

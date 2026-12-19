@@ -452,6 +452,9 @@ namespace llarp
 
     if (conf.router.m_workerThreads > 0)
       m_lmq->set_general_threads(conf.router.m_workerThreads);
+    m_inlineWork = conf.router.m_inlineWork;
+    if (m_inlineWork)
+      LogInfo("running crypto jobs on the event loop (inline work)");
 
     log::debug(logcat, "Starting OMQ server");
     m_lmq->start();
@@ -1767,6 +1770,12 @@ namespace llarp
   void
   Router::QueueWork(std::function<void(void)> func)
   {
+    // android (G48): see RouterConfig::m_inlineWork
+    if (m_inlineWork and _loop)
+    {
+      _loop->call_soon(std::move(func));
+      return;
+    }
     m_lmq->job(tsan_handoff(std::move(func)));
   }
 

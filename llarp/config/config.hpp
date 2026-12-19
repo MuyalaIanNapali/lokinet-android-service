@@ -66,6 +66,10 @@ namespace llarp
     bool m_blockBogons = false;
 
     int m_workerThreads = -1;
+
+    /// android (G48): run Router::QueueWork jobs on the event loop (call_soon) instead of the
+    /// oxenmq worker pool.  Set by the embedded library (clients); daemons keep the pool.
+    bool m_inlineWork = false;
     int m_numNetThreads = -1;
 
     size_t m_JobQueueSize = 0;
