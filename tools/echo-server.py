@@ -13,6 +13,7 @@ import base64
 import hashlib
 import socket
 import struct
+import time
 import sys
 import threading
 
@@ -99,6 +100,25 @@ def ws_client(c):
                     return
                 if opcode == 0x9:  # ping
                     ws_send(c, 0xA, data)
+                elif opcode == 0x1 and data.startswith(b"push "):
+                    # "push N S": send N text frames, one every S seconds, while the client stays
+                    # silent (plan R12: server-initiated traffic to an idle client)
+                    try:
+                        _, n, every = data.split()
+                        n, every = int(n), float(every)
+                    except ValueError:
+                        ws_send(c, 0x1, b"bad push")
+                        continue
+
+                    def pusher(c=c, n=n, every=every):
+                        for i in range(n):
+                            time.sleep(every)
+                            try:
+                                ws_send(c, 0x1, b"pushed %d %d" % (i, int(time.time())))
+                            except OSError:
+                                return
+
+                    threading.Thread(target=pusher, daemon=True).start()
                 elif opcode in (0x1, 0x2):
                     ws_send(c, opcode, data)
         except (ConnectionError, OSError):

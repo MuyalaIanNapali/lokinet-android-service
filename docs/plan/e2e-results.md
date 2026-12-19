@@ -153,3 +153,6 @@ phone) both reported their paths dead, so it looks like a shared uplink outage, 
 | R4 WebSocket echo (check 6), helper tunnel | PASS: 1000 echoes in 16.8 s (50 in flight), 300 s idle, 1000 more in 18.5 s, no disconnect |
 | R5 TURN (check 10), turnutils_uclient through the helper's UDP relay to coturn on the SNApp | PASS: allocation, 18/20 relayed back, RTT ~660 ms |
 | R6 link keepalive (G40) | every 5.00 s on quiet links after the fix (was never) |
+| R10 2/2 hops (decided 2026-12-19), 160 B UDP echo, 3 x 200 | laptop median 505 / 573 / 555 ms; Redmi Note 8 494 / 523 / 766 ms; loss 0-1.5 %; access RTT ~28 ms |
+| G48 frame MAC (Redmi, call rate) | 34-36 % vs 38-44 % of a core without; compatible both ways with older peers |
+| G48 inline work (Redmi) | call rate 47 % vs 82-107 %, 1 Mbit/s 64 % vs 139 % of a core |

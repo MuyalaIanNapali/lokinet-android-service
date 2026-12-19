@@ -43,6 +43,7 @@ Since this was written: G32-G48 found; G32-G46 fixed, G47 part fixed, G48 open. 
 - **Phone CPU:** idle helper 3.2 % of a core; a 1 Mbit/s UDP stream takes 98 % of a core on the A35 (G48, open; host 17-23 %). Matters for calls/video and battery (R9).
 - **Host release soak: passes** (2 h, RSS +1 %).
 - **New risk (G49):** on the owner's Wi-Fi a sustained Lokinet UDP flow (a call) gets the whole device throttled within ~13 min (laptop ping 58 ms -> 70-89 s, 40-50 % loss), clearing ~5 min after it stops. Calls over Lokinet may be unusable on networks that shape P2P/VPN-like UDP; this weighs on option 5 (calls outside Lokinet) and on a TCP fallback.
+- **R10 decided 2026-12-19: 2 client + 2 server hops** (option 1). Applied: helper defaults to 2 hops (`--hops`), SNApp at 2. Measured on the current network (laptop ping to 1.1.1.1 ~28 ms; `r10-latency-2x2.txt`, 3 x 200 x 160 B each): **laptop median 505 / 573 / 555 ms, Redmi 494 / 523 / 766 ms**, loss 0-1.5 %. Better than 4/4 (0.6-1 s) but still ~0.5 s: the 300 ms target is not met at 2/2 on this network either; almost all of it is the relay round trip (relays mostly in Europe).
 - **Latency criterion unchanged:** still not met at 4/4 hops; the decision (R10, options below) is still the owner's.
 
 ## Not yet covered (do not change the verdict, but should be closed before release)
