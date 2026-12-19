@@ -53,48 +53,11 @@ if (ANDROID)
 endif()
 
 if(CMAKE_SYSTEM_NAME MATCHES "Linux")
-  target_sources(lokinet-platform PRIVATE linux/dbus.cpp)
-  if(WITH_SYSTEMD)
-    target_sources(lokinet-platform PRIVATE linux/sd_service_manager.cpp)
-  else()
-    target_sources(lokinet-platform PRIVATE util/nop_service_manager.cpp)
-  endif()
+  target_sources(lokinet-platform PRIVATE linux/dbus.cpp util/nop_service_manager.cpp)
 endif()
 
-if (WIN32)
-  target_sources(lokinet-platform PRIVATE
-    net/win32.cpp
-    vpn/win32.cpp
-    win32/service_manager.cpp
-    win32/exec.cpp)
-  add_library(lokinet-win32 STATIC
-    win32/dll.cpp
-    win32/exception.cpp)
-  add_library(lokinet-wintun STATIC
-    win32/wintun.cpp)
-  add_library(lokinet-windivert STATIC
-    win32/windivert.cpp)
-    
-  # wintun and windivert are privated linked by lokinet-platform
-  # this is so their details do not leak out to deps of lokinet-platform
-  # wintun and windivert still need things from lokinet-platform
-  target_compile_options(lokinet-wintun PUBLIC -I${CMAKE_BINARY_DIR}/wintun/include/)
-  target_compile_options(lokinet-windivert PUBLIC -I${CMAKE_BINARY_DIR}/WinDivert-${WINDIVERT_VERSION}/include/)
-  target_include_directories(lokinet-windivert PUBLIC ${PROJECT_SOURCE_DIR})
-  target_link_libraries(lokinet-wintun PUBLIC lokinet-platform lokinet-util lokinet-config)
-  target_link_libraries(lokinet-win32 PUBLIC lokinet-util)
-  target_link_libraries(lokinet-windivert PUBLIC oxen-logging)
-  target_link_libraries(lokinet-windivert PRIVATE lokinet-win32)
-  target_link_libraries(lokinet-platform PRIVATE lokinet-win32 lokinet-wintun lokinet-windivert)
-else()
-  target_sources(lokinet-platform PRIVATE
-    net/posix.cpp)
-endif()
+target_sources(lokinet-platform PRIVATE net/posix.cpp)
 
-
-if(CMAKE_SYSTEM_NAME MATCHES "FreeBSD")
-  target_include_directories(lokinet-platform SYSTEM PUBLIC /usr/local/include)
-endif()
 
 add_library(lokinet-dns
   STATIC
@@ -106,10 +69,6 @@ add_library(lokinet-dns
   dns/serialize.cpp
   dns/server.cpp
   dns/srv_data.cpp)
-
-if(WITH_SYSTEMD)
-  target_sources(lokinet-dns PRIVATE dns/nm_platform.cpp dns/sd_platform.cpp)
-endif()
 
 target_link_libraries(lokinet-dns PUBLIC lokinet-platform uvw)
 target_link_libraries(lokinet-dns PRIVATE libunbound lokinet-config)
@@ -261,19 +220,6 @@ endforeach()
 configure_file("bootstrap-fallbacks.cpp.in" "${CMAKE_CURRENT_BINARY_DIR}/bootstrap-fallbacks.cpp" @ONLY)
 target_sources(lokinet-amalgum PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/bootstrap-fallbacks.cpp")
 
-if(WITH_PEERSTATS_BACKEND)
-  target_compile_definitions(lokinet-amalgum PRIVATE -DLOKINET_PEERSTATS_BACKEND)
-  target_link_libraries(lokinet-amalgum PUBLIC sqlite_orm)
-endif()
-
-if(WITH_HIVE)
-  target_sources(lokinet-amalgum PRIVATE
-    tooling/router_hive.cpp
-    tooling/hive_router.cpp
-    tooling/hive_context.cpp
-  )
-endif()
-
 # TODO: make libunbound hidden behind a feature flag like sqlite for embedded lokinet
 target_link_libraries(lokinet-amalgum PRIVATE libunbound)
 
@@ -309,23 +255,6 @@ if(BUILD_LIBLOKINET)
   include(GNUInstallDirs)
   add_library(lokinet-shared SHARED lokinet_shared.cpp)
   target_link_libraries(lokinet-shared PUBLIC lokinet-amalgum)
-  if(WIN32)
-    set(CMAKE_SHARED_LIBRARY_PREFIX_CXX "")
-  endif()
   set_target_properties(lokinet-shared PROPERTIES OUTPUT_NAME lokinet)
-  if(WIN32)
-    target_link_libraries(lokinet-shared PUBLIC ws2_32 iphlpapi -fstack-protector)
-    install(TARGETS lokinet-shared DESTINATION bin COMPONENT liblokinet)
-  elseif(NOT APPLE)
-    install(TARGETS lokinet-shared LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT liblokinet)
-  endif()
+  install(TARGETS lokinet-shared LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT liblokinet)
 endif()
-
-if(APPLE)
-  add_subdirectory(apple)
-  target_sources(lokinet-platform PRIVATE util/nop_service_manager.cpp)
-endif()
-
-file(GLOB_RECURSE docs_SRC */*.hpp *.hpp)
-
-set(DOCS_SRC ${docs_SRC} PARENT_SCOPE)

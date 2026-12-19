@@ -839,3 +839,19 @@ The current patch set has 8 modified files (`make-patches.sh`): `lokinet_shared.
   - Idle-traffic A/B (`r12-idle-ab.txt`, same build, container, 10 min each): not publishing 4.8 / 5.4 and 5.4 / 5.7 MB/h (down / up), publishing 5.7 / 5.5 and 5.5 / 5.5 MB/h (12 and 7 publishes): a small saving, within run-to-run noise. Idle traffic per client is now ~5.5 MB/h each way (was 11.5 / 9.6 before G47).
   - Builds with G52 + R12: daemon 0dfcf5c60676, Android, ASan, 0 warnings. Regression chain started (light-test with the Redmi, ASan freeze, WebSocket, concurrency, push without publishing, 10 min UDP trace).
   - **Regression PASS for G52 + R12** (`light-1219-1708-g52`, daemon 0dfcf5c60676): e2e 7/7, outage PASS, Redmi 7/7 (2 hops: repeat GETs ~1.1 s, 1 MB 18.9 s, echo 24.6 s); ASan freeze 6/6, 0 reports; WebSocket 1000 + 1000, 300 s idle, no disconnect; concurrency PASS; push without publishing 5/5; **10 min call-rate UDP trace 0.7 % loss** with 2 intro relays used (`g52-trace-reg.txt`): the rotation costs no loss of its own. (A bad relay can't be reproduced on demand, so the fix's benefit is by construction: at most one rotation, ~5 min, on such a relay.)
+- **Phase 7 (2026-12-19).**
+  - Docs: tasks 4 and 5 done: `THIRD-PARTY-LICENSES.md` and a new `readme.md`. Task 6 done: memories updated for both projects.
+  - Task 2: removed the CMake options and branches for Apple, Windows, daemon, tests, hive, GUI, installer, peerstats, bootstrap tool, systemd, coverage, cross-compile and docs, plus the external submodule check. Deleted 13 unused cmake modules, the doxygen/mkdocs files, `external/cpr`, the cppzmq demo and `llarp/apple`.
+  - Tasks 1 and 3: the used-files check against every build's depfiles finds 11 tracked sources unused. All are kept: test tools, a public API header, and library headers in fmt, oxenc and ntrup. `external/` has no docs, tests or CI left; Phase 0 had already removed them.
+  - **Task 7, final run from clean:**
+    - Tree: 985 tracked files (llarp 375, external 421).
+    - Builds: host release, ASan and 3 Android ABIs in 41 min. No warnings in our code (it builds with `-Werror`). The 3947 warnings are all in downloaded or vendored dependencies; 3536 of them are one `__ANDROID_API__` redefinition.
+    - `check-elf` OK on every ABI.
+    - Sizes: helper 10.68 / 9.68 / 11.14 MB (arm64 / armeabi-v7a / x86_64); liblokinet 14.14 / 12.37 / 14.58 MB.
+    - Daemon rebuilt from upstream plus the patch: 0dfcf5c60676, identical to the deployed one.
+    - e2e 7/7; Redmi 7/7.
+    - **ASan pair test FAILED.** The serving probes are embedded clients, and since R12 they no longer publish their introset, so nobody could find them. The probe's serve modes now set `LOKINET_PUBLISH_INTROSET=1`.
+    - One ASan heap-use-after-free in the UDP client after its `udp_establish` timed out. The stack was lost when the test killed the process. Rerunning with the fixed probe.
+    - ASan pair test rerun with the fixed probe (`p7-pair-asan2`): **6 of 6 PASS, 0 ASan reports**. Both serving probes published their introsets.
+    - The use-after-free didn't come back in 3 runs of the same timeout case (a UDP client to an unreachable address). 12 more runs are going, with ASan writing its report to a file.
+    - Not run here: the app's instrumented tests. They belong to the app repo.

@@ -461,6 +461,10 @@ int main(int argc, char** argv)
         out("RESULT FAIL keyfile %s\n", keyfile);
         return EXIT_FAIL;
     }
+    // A serving instance must be found by its address, so it publishes its introset (the embedded
+    // library no longer does by default, R12).  An explicit LOKINET_PUBLISH_INTROSET wins.
+    if (strcmp(cmd, "serve") == 0 || strcmp(cmd, "udp-serve") == 0)
+        setenv("LOKINET_PUBLISH_INTROSET", "1", 0);
     if (lokinet_context_start(ctx) != 0)
     {
         out("RESULT FAIL start\n");
