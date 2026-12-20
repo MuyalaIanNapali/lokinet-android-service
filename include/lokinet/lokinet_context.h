@@ -62,6 +62,12 @@ extern "C"
   void EXPORT
   lokinet_network_changed(struct lokinet_context*);
 
+  /// Start (on != 0) or stop publishing this client's introset, so other Lokinet clients can
+  /// reach it by its .loki address (for example for a direct call), only while it needs to be.
+  /// Clients start unpublished.  Returns 0, EINVAL, or ENOTCONN if the context isn't running.
+  int EXPORT
+  lokinet_set_reachable(int on, struct lokinet_context*);
+
   int EXPORT
   lokinet_set_data_dir(const char* path, struct lokinet_context*);
 

@@ -543,6 +543,21 @@ extern "C"
   }
 
   int EXPORT
+  lokinet_set_reachable(int on, struct lokinet_context* ctx)
+  {
+    if (ctx == nullptr)
+      return EINVAL;
+    auto lock = ctx->acquire();
+    if (not ctx->impl->IsUp())
+      return ENOTCONN;
+    auto ep = ctx->endpoint();
+    if (ep == nullptr)
+      return ENOTCONN;
+    ctx->impl->CallSafe([ep, on]() { ep->SetPublishIntroSet(on != 0); });
+    return 0;
+  }
+
+  int EXPORT
   lokinet_set_data_dir(const char* path, struct lokinet_context* ctx)
   {
     if (ctx == nullptr or path == nullptr or *path == 0)

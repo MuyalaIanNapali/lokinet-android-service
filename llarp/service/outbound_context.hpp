@@ -172,7 +172,9 @@ namespace llarp
       uint16_t m_BuildFails = 0;
       llarp_time_t m_LastInboundTraffic = 0s;
       bool m_GotInboundTraffic = false;
-      llarp_time_t m_LastSilentShift = 0s;  // android (issue D)
+      llarp_time_t m_LastSilentShift = 0s;
+      llarp_time_t m_LastRouteLog = 0s;
+      bool m_SwapWanted = false;  // android (issue D)
       std::unordered_map<PathID_t, llarp_time_t> m_SilentIntros;  // android (issue D)
 
      public:

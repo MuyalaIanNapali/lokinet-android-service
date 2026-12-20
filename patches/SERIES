@@ -1,6 +1,6 @@
 # base: 72902c93af89b8b0eedb698318a8ec9237fa46a1
-# generated: 2026-12-20T00:21:25Z
-# sha256: d9cc70fde70303353ce93147fe8f97edc92c82627b01f23dbe521b9ff9080216
+# generated: 2026-12-20T07:41:39Z
+# sha256: ea811c54240cb77ffdd2637039f250109c09d9309b8b2c41d5261dc6417d04b5
 M external/ngtcp2/lib/ngtcp2_conn.c
 M include/lokinet/lokinet_context.h
 M include/lokinet/lokinet_udp.h
@@ -27,6 +27,7 @@ M llarp/path/path.cpp
 M llarp/path/path.hpp
 M llarp/path/path_context.cpp
 M llarp/path/pathbuilder.cpp
+M llarp/path/pathset.cpp
 M llarp/quic/client.cpp
 M llarp/quic/connection.cpp
 M llarp/quic/connection.hpp

@@ -167,6 +167,11 @@ namespace llarp
       bool
       ShouldPublishDescriptors(llarp_time_t now) const override;
 
+      /// android (direct calls): start or stop publishing our introset at runtime, so a client
+      /// can be reachable by address only while it needs to be.  Call on the event loop.
+      void
+      SetPublishIntroSet(bool on);
+
       void
       SRVRecordsChanged() override;
 

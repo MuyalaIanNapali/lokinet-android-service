@@ -185,8 +185,11 @@ namespace llarp
           {
             if (chosen == nullptr)
               chosen = itr->second;
+            // android (call latency): an unmeasured path (latency 0) must not beat a measured one
             else if (
-                chosen->intro.latency != 0s and chosen->intro.latency > itr->second->intro.latency)
+                itr->second->intro.latency != 0s
+                and (chosen->intro.latency == 0s
+                     or chosen->intro.latency > itr->second->intro.latency))
               chosen = itr->second;
           }
         }

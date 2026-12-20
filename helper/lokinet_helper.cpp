@@ -22,6 +22,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <tuple>
 #include <memory>
@@ -449,19 +450,244 @@ namespace
         free_exposed_port(flow.exposed_port);
     }
 
+    // ------------------------------------------------------------------------------------------
+    // Direct peer relays (`udp_peer`, for calls straight between two clients).
+    //
+    // Both clients bind the same Lokinet UDP port and accept flows only from each other's .loki
+    // address, so A:P <-> B:P is one flow in each direction.  The app's loopback socket sends to
+    // `local_port`; the newest app source port gets the replies (packets that arrive before the app
+    // has sent anything are queued, a few).
+    //
+    // Only one side dials: two sessions in opposite directions confuse both ends (each answers on
+    // its own outbound session, so the other's outbound session sees nothing back and is dropped as
+    // half open).  The client with the lower address dials (caller); the other answers on the
+    // inbound session (answerer) and is the only one that publishes its introset, while any
+    // answerer relay is open.
+
+    struct PeerRelay
+    {
+        int fd = -1;
+        uint16_t local_port = 0;
+        std::string host;
+        uint16_t port = 0;
+        int socket_id = -1;
+        lokinet_udp_flowinfo remote{};
+        std::mutex m;
+        sockaddr_in app{};
+        bool have_app = false;
+        std::deque<std::string> pending;
+        bool caller = false;
+        std::atomic<bool> closed{false};
+        std::atomic<bool> establishing{false};
+        clk::time_point last_establish{};
+    };
+
+    constexpr size_t PEER_PENDING_MAX = 32;
+    constexpr auto PEER_ESTABLISH_TIMEOUT = 60s;
+    constexpr auto PEER_ESTABLISH_RETRY = 6s;  // > Lokinet's 5 s repeat-lookup filter
+
+    std::map<uint16_t, std::shared_ptr<PeerRelay>> g_peer_by_local;          // under g_udp_mutex
+    std::map<std::pair<std::string, uint16_t>, uint16_t> g_peer_by_remote;  // under g_udp_mutex
+    // Closed relays stay allocated: a Lokinet callback may still hold the raw pointer.
+    std::vector<std::shared_ptr<PeerRelay>> g_peer_graveyard;               // under g_udp_mutex
+    int g_answerers = 0;                                                     // under g_udp_mutex
+
+    int peer_filter(void* user, const lokinet_udp_flowinfo* remote, void** flowdata, int* timeout)
+    {
+        auto* relay = static_cast<PeerRelay*>(user);
+        if (relay->closed
+            || std::strncmp(remote->remote_host, relay->remote.remote_host, sizeof(remote->remote_host)) != 0
+            || remote->remote_port != relay->port)
+            return EPERM;
+        *flowdata = relay;
+        *timeout = static_cast<int>(UDP_IDLE_TIMEOUT.count());
+        return 0;
+    }
+
+    void peer_recv(const lokinet_udp_flowinfo*, const char* data, size_t len, void* flowdata)
+    {
+        auto* relay = static_cast<PeerRelay*>(flowdata);
+        if (!relay || relay->closed)
+            return;
+        std::lock_guard l{relay->m};
+        if (relay->have_app)
+            ::sendto(relay->fd, data, len, 0, reinterpret_cast<const sockaddr*>(&relay->app), sizeof(relay->app));
+        else if (relay->pending.size() < PEER_PENDING_MAX)
+            relay->pending.emplace_back(data, len);
+    }
+
+    void peer_timeout(const lokinet_udp_flowinfo*, void*)
+    {
+        // the next packet either way opens a new flow
+    }
+
+    void peer_create_flow(void* user, void** flowdata, int* timeout)
+    {
+        *flowdata = user;
+        *timeout = static_cast<int>(UDP_IDLE_TIMEOUT.count());
+    }
+
+    // Make sure we have a session to the peer (it may not be published yet: keep trying).
+    void peer_establish(const std::shared_ptr<PeerRelay>& relay)
+    {
+        if (relay->establishing.exchange(true))
+            return;
+        relay->last_establish = clk::now();
+        std::thread{[relay] {
+            const auto deadline = clk::now() + PEER_ESTABLISH_TIMEOUT;
+            while (!g_stopping && !relay->closed && clk::now() < deadline)
+            {
+                const auto t0 = clk::now();
+                int r = lokinet_udp_establish(peer_create_flow, relay.get(), &relay->remote, g_ctx);
+                helper_log("udp peer " + std::to_string(relay->port) + ": dial "
+                           + (r == 0 ? std::string{"ok"} : std::string{std::strerror(r)}) + " after "
+                           + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(clk::now() - t0).count())
+                           + " ms");
+                if (r == 0 || r == EADDRINUSE)  // EADDRINUSE: the peer reached us first
+                    break;
+                std::this_thread::sleep_for(PEER_ESTABLISH_RETRY);
+            }
+            relay->establishing = false;
+        }}.detach();
+    }
+
+    void peer_from_app(PeerRelay& relay, const std::shared_ptr<PeerRelay>& keep, const sockaddr_in& src,
+                       const char* data, size_t n)
+    {
+        {
+            std::lock_guard l{relay.m};
+            relay.app = src;
+            if (!relay.have_app)
+            {
+                relay.have_app = true;
+                for (auto& pkt : relay.pending)
+                    ::sendto(relay.fd, pkt.data(), pkt.size(), 0, reinterpret_cast<const sockaddr*>(&relay.app),
+                             sizeof(relay.app));
+                relay.pending.clear();
+            }
+        }
+        if (lokinet_udp_flow_send(&relay.remote, data, n, g_ctx) != 0 && relay.caller
+            && clk::now() - relay.last_establish > PEER_ESTABLISH_RETRY)
+            peer_establish(keep);
+    }
+
+    void op_udp_peer(int64_t id, const json& req)
+    {
+        auto host = req.value("host", std::string{});
+        auto port = valid_port(req.value("port", json{}));
+        if (!valid_host(host))
+            return reply_err(id, "bad_host", "host must be a <52 chars>.loki address");
+        if (!port)
+            return reply_err(id, "bad_request", "port must be 1-65535");
+        if (!g_ever_ready)
+            return reply_err(id, "not_ready", "lokinet is not ready yet");
+        auto serial = lock_destination('p', host, *port);
+        {
+            std::lock_guard l{g_udp_mutex};
+            if (auto it = g_peer_by_remote.find({host, *port}); it != g_peer_by_remote.end())
+                return reply_ok(id, {{"local_port", it->second}});
+            if (g_exposed_in_use.count(*port))
+                return reply_err(id, "busy", "that Lokinet port is already in use by another relay");
+            g_exposed_in_use.insert(*port);
+        }
+        auto release = [&] { free_exposed_port(*port); };
+        int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);  // loopback only (contract §4)
+        socklen_t al = sizeof(a);
+        if (fd < 0 || ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0
+            || ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &al) != 0)
+        {
+            if (fd >= 0)
+                ::close(fd);
+            release();
+            return reply_err(id, "internal", std::string{"udp socket: "} + std::strerror(errno));
+        }
+        auto relay = std::make_shared<PeerRelay>();
+        {
+            char* own = lokinet_address(g_ctx);
+            relay->caller = own && std::string{own} < host;
+            std::free(own);
+        }
+        relay->fd = fd;
+        relay->local_port = ntohs(a.sin_port);
+        relay->host = host;
+        relay->port = *port;
+        std::snprintf(relay->remote.remote_host, sizeof(relay->remote.remote_host), "%s", host.c_str());
+        relay->remote.remote_port = *port;
+        lokinet_udp_bind_result br{};
+        if (int err = lokinet_udp_bind(*port, peer_filter, peer_recv, peer_timeout, relay.get(), &br, g_ctx))
+        {
+            ::close(fd);
+            release();
+            return reply_err(id, "internal", std::string{"udp bind: "} + std::strerror(err));
+        }
+        relay->socket_id = br.socket_id;
+        relay->remote.socket_id = br.socket_id;
+        bool publish;
+        {
+            std::lock_guard l{g_udp_mutex};
+            g_peer_by_local[relay->local_port] = relay;
+            g_peer_by_remote[{host, *port}] = relay->local_port;
+            publish = !relay->caller && ++g_answerers == 1;
+        }
+        if (publish)
+            lokinet_set_reachable(1, g_ctx);
+        if (relay->caller)
+            peer_establish(relay);
+        [[maybe_unused]] auto w = ::write(g_wake_pipe[1], "p", 1);
+        helper_log("udp peer relay " + std::to_string(*port) + " on 127.0.0.1:" + std::to_string(relay->local_port)
+                   + (relay->caller ? " (caller)" : " (answerer)"));
+        reply_ok(id, {{"local_port", relay->local_port}, {"role", relay->caller ? "caller" : "answerer"}});
+    }
+
+    bool close_peer(uint16_t local_port)
+    {
+        std::shared_ptr<PeerRelay> relay;
+        bool unpublish;
+        {
+            std::lock_guard l{g_udp_mutex};
+            auto it = g_peer_by_local.find(local_port);
+            if (it == g_peer_by_local.end())
+                return false;
+            relay = it->second;
+            g_peer_by_local.erase(it);
+            g_peer_by_remote.erase({relay->host, relay->port});
+            g_peer_graveyard.push_back(relay);
+            unpublish = !relay->caller && --g_answerers == 0;
+        }
+        relay->closed = true;
+        lokinet_udp_close(relay->socket_id, g_ctx);
+        free_exposed_port(relay->port);
+        {
+            std::lock_guard l{relay->m};
+            ::close(relay->fd);
+            relay->fd = -1;
+        }
+        if (unpublish)
+            lokinet_set_reachable(0, g_ctx);
+        return true;
+    }
+
     void udp_relay_thread()
     {
         std::vector<char> buf(MAX_DATAGRAM);
         while (!g_stopping)
         {
             std::vector<std::shared_ptr<UdpRelay>> relays;
+            std::vector<std::shared_ptr<PeerRelay>> peers;
             {
                 std::lock_guard l{g_udp_mutex};
                 for (auto& [p, r] : g_udp_by_local)
                     relays.push_back(r);
+                for (auto& [p, r] : g_peer_by_local)
+                    peers.push_back(r);
             }
             std::vector<pollfd> pfds;
             for (auto& r : relays)
+                pfds.push_back({r->fd, POLLIN, 0});
+            for (auto& r : peers)
                 pfds.push_back({r->fd, POLLIN, 0});
             pfds.push_back({g_wake_pipe[0], POLLIN, 0});
             ::poll(pfds.data(), pfds.size(), 250);
@@ -509,6 +735,29 @@ namespace
                         continue;
                     flow->last_activity = clk::now();
                     lokinet_udp_flow_send(&flow->remote, buf.data(), static_cast<size_t>(n), g_ctx);
+                }
+            }
+            for (size_t i = 0; i < peers.size(); i++)
+            {
+                if (!(pfds[relays.size() + i].revents & POLLIN))
+                    continue;
+                auto& r = *peers[i];
+                for (;;)
+                {
+                    sockaddr_in src{};
+                    socklen_t sl = sizeof(src);
+                    ssize_t n;
+                    {
+                        std::lock_guard l{r.m};
+                        if (r.fd < 0)
+                            break;
+                        n = ::recvfrom(r.fd, buf.data(), buf.size(), MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&src), &sl);
+                    }
+                    if (n < 0)
+                        break;
+                    if (src.sin_addr.s_addr != htonl(INADDR_LOOPBACK))
+                        continue;  // only local apps may use the relay
+                    peer_from_app(r, peers[i], src, buf.data(), static_cast<size_t>(n));
                 }
             }
             // expire idle flows
@@ -626,6 +875,8 @@ namespace
                 op_tcp(id, req);
             else if (op == "udp")
                 op_udp(id, req);
+            else if (op == "udp_peer")
+                op_udp_peer(id, req);
             else if (op == "status")
             {
                 char* addr = lokinet_address(g_ctx);
@@ -645,7 +896,7 @@ namespace
                 auto lp = valid_port(req.value("local_port", json{}));
                 if (!lp)
                     return reply_err(id, "bad_request", "local_port must be 1-65535");
-                if (close_tcp(*lp) || close_udp(*lp))
+                if (close_tcp(*lp) || close_udp(*lp) || close_peer(*lp))
                     reply_ok(id);
                 else
                     reply_err(id, "bad_request", "no tunnel on that local_port");
@@ -728,7 +979,8 @@ int main(int argc, char** argv)
     if (!netid.empty())
         lokinet_set_netid(netid.c_str());
 
-    emit(json{{"ev", "hello"}, {"protocol", PROTOCOL_VERSION}, {"version", HELPER_VERSION}});
+    emit(json{{"ev", "hello"}, {"protocol", PROTOCOL_VERSION}, {"version", HELPER_VERSION},
+              {"features", json::array({"udp_peer"})}});
 
     g_ctx = lokinet_context_new();
     if (int err = lokinet_set_data_dir(data_dir.c_str(), g_ctx))

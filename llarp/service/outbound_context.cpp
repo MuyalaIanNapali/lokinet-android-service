@@ -14,6 +14,7 @@
 
 #include <random>
 #include <algorithm>
+#include <set>
 
 namespace llarp
 {
@@ -56,6 +57,30 @@ namespace llarp
 
     constexpr auto OutboundContextNumPaths = 4;
 
+    // android (call latency): a session's round trip is our path to the remote's intro relay plus the
+    // remote's path from that relay (the latency it advertises in the intro).  Upstream chose intros
+    // by newness only, so a call could sit on a 1.5 s intro next to a 0.2 s one.  Prefer low
+    // advertised latency; LOKINET_LATENCY_CHOICE=0 restores newness-only choice.
+    static bool
+    LatencyChoice()
+    {
+      static const bool on = [] {
+        const char* e = std::getenv("LOKINET_LATENCY_CHOICE");
+        return not(e and e[0] == '0');
+      }();
+      return on;
+    }
+
+    /// advertised latency of an intro; unknown counts as slow
+    static llarp_time_t
+    IntroScore(const Introduction& intro)
+    {
+      return intro.latency > 0s ? intro.latency : 1s;
+    }
+
+    /// intros that still have some life left are preferred by latency
+    static constexpr auto IntroPreferLife = 2min;
+
     OutboundContext::OutboundContext(const IntroSet& introset, Endpoint* parent)
         : path::Builder{parent->Router(), OutboundContextNumPaths, parent->numHops}
         , SendContext{introset.addressKeys, {}, this, parent}
@@ -75,6 +100,16 @@ namespace llarp
         it += std::uniform_int_distribution<size_t>{0, introset.intros.size() - 1}(rng);
       }
       m_NextIntro = *it;
+      if (LatencyChoice())
+      {
+        // the fastest of those with some life left (ties stay random: start from the random pick)
+        const auto now = parent->Now();
+        for (const auto& intro : introset.intros)
+          if (not intro.ExpiresSoon(now, IntroPreferLife)
+              and (m_NextIntro.ExpiresSoon(now, IntroPreferLife)
+                   or IntroScore(intro) < IntroScore(m_NextIntro)))
+            m_NextIntro = intro;
+      }
       currentConvoTag.Randomize();
       lastShift = Now();
       // add send and connect timeouts to the parent endpoints path alignment timeout
@@ -91,6 +126,7 @@ namespace llarp
     {
       if (remoteIntro != m_NextIntro)
       {
+        m_SwapWanted = false;
         remoteIntro = m_NextIntro;
         m_DataHandler->PutSenderFor(currentConvoTag, currentIntroSet.addressKeys, false);
         m_DataHandler->PutIntroFor(currentConvoTag, remoteIntro);
@@ -168,15 +204,27 @@ namespace llarp
       // android (issue D): skip intros we recently found silent
       for (auto itr = m_SilentIntros.begin(); itr != m_SilentIntros.end();)
         itr = now - itr->second > 5min ? m_SilentIntros.erase(itr) : std::next(itr);
-      for (const auto& intro : currentIntroSet.intros)
+      if (LatencyChoice())
       {
-        if (m_SilentIntros.count(intro.pathID))
-          continue;
-        if (intro.expiresAt > selectedIntro.expiresAt and intro.router != r)
+        for (const auto& intro : currentIntroSet.intros)
         {
-          selectedIntro = intro;
+          if (m_SilentIntros.count(intro.pathID) or intro.router == r
+              or intro.ExpiresSoon(now, IntroPreferLife))
+            continue;
+          if (selectedIntro.router.IsZero() or IntroScore(intro) < IntroScore(selectedIntro))
+            selectedIntro = intro;
         }
       }
+      if (selectedIntro.router.IsZero())
+        for (const auto& intro : currentIntroSet.intros)
+        {
+          if (m_SilentIntros.count(intro.pathID))
+            continue;
+          if (intro.expiresAt > selectedIntro.expiresAt and intro.router != r)
+          {
+            selectedIntro = intro;
+          }
+        }
       if (selectedIntro.router.IsZero() || selectedIntro.ExpiresSoon(now))
         return;
       m_NextIntro = selectedIntro;
@@ -223,8 +271,55 @@ namespace llarp
       }
       else if (p->Endpoint() == m_NextIntro.router)
       {
-        // we now have a path to the next intro, swap intros
-        SwapIntros();
+        // we now have a path to the next intro, swap intros.
+        // android (call latency): upstream swapped whenever a path to the pre-selected next intro was
+        // built, so a session on the fastest intro moved to the next one ~20 s after starting, and
+        // again at every rebuild.  Swap only when we decided to move, when the current intro can't be
+        // used, or when the new route is clearly faster.
+        bool swap = not LatencyChoice() or m_SwapWanted or remoteIntro.router.IsZero()
+            or remoteIntro.ExpiresSoon(Now(), path::intro_path_spread);
+        if (not swap)
+        {
+          const auto cur = GetPathByRouter(remoteIntro.router);
+          if (not cur)
+            swap = true;
+          else
+          {
+            const auto now_rtt = IntroScore(remoteIntro) + cur->intro.latency;
+            const auto new_rtt = IntroScore(m_NextIntro) + p->intro.latency;
+            swap = new_rtt + 50ms < now_rtt and new_rtt * 100 < now_rtt * 85;
+            if (swap)
+              LogInfo(Name(), " moving to the faster intro on ", m_NextIntro.router.ShortString(),
+                      " (~", new_rtt.count(), " ms vs ~", now_rtt.count(), " ms)");
+          }
+        }
+        if (swap)
+          SwapIntros();
+      }
+      else if (LatencyChoice() and not remoteIntro.router.IsZero() and p->Endpoint() != remoteIntro.router)
+      {
+        // android (call latency): a probe path to another of the remote's intro relays (see
+        // GetHopsForBuild) is built.  Our half of the round trip is only known now; move if this
+        // relay's total is clearly lower.
+        const Introduction* best = nullptr;
+        for (const auto& intro : currentIntroSet.intros)
+          if (intro.router == p->Endpoint() and not intro.ExpiresSoon(Now(), path::intro_path_spread)
+              and not m_SilentIntros.count(intro.pathID)
+              and (not best or IntroScore(intro) < IntroScore(*best)))
+            best = &intro;
+        const auto cur = GetPathByRouter(remoteIntro.router);
+        if (best and cur)
+        {
+          const auto now_rtt = IntroScore(remoteIntro) + cur->intro.latency;
+          const auto new_rtt = IntroScore(*best) + p->intro.latency;
+          if (new_rtt + 50ms < now_rtt and new_rtt * 100 < now_rtt * 85)
+          {
+            LogInfo(Name(), " moving to the faster intro on ", best->router.ShortString(), " (~",
+                    new_rtt.count(), " ms vs ~", now_rtt.count(), " ms)");
+            m_NextIntro = *best;
+            SwapIntros();
+          }
+        }
       }
     }
 
@@ -414,6 +509,7 @@ namespace llarp
         UpdateIntroSet();
         MarkCurrentIntroBad(now);
         ShiftIntroRouter(remoteIntro.router);
+        m_SwapWanted = true;
       }
       // check for stale intros
       // update the introset if we think we need to
@@ -428,19 +524,25 @@ namespace llarp
       {
         if (not remoteIntro.router.IsZero() and not GetPathByRouter(remoteIntro.router))
         {
-          // pick another good intro if we have no path on our current intro
-          std::vector<Introduction> otherIntros;
-          ForEachPath([now, router = remoteIntro.router, &otherIntros](auto path) {
-            if (path and path->IsReady() and path->Endpoint() != router
-                and not path->ExpiresSoon(now, path::intro_path_spread))
-            {
-              otherIntros.emplace_back(path->intro);
-            }
-          });
-          if (not otherIntros.empty())
+          // pick another good intro if we have no path on our current intro.
+          // android (call latency): upstream took the intro of one of *our* paths here (our path ID
+          // at that relay), so frames went to the wrong path and were lost until the next shift.
+          // Use one of the remote's intros on a relay we do have a path to, fastest first.
+          const Introduction* best = nullptr;
+          for (const auto& intro : currentIntroSet.intros)
           {
-            std::shuffle(otherIntros.begin(), otherIntros.end(), CSRNG{});
-            remoteIntro = otherIntros[0];
+            if (intro.router == remoteIntro.router or intro.ExpiresSoon(now)
+                or m_SilentIntros.count(intro.pathID) or not GetPathByRouter(intro.router))
+              continue;
+            if (not best or IntroScore(intro) < IntroScore(*best))
+              best = &intro;
+          }
+          if (best)
+          {
+            LogInfo(Name(), " no path to the intro on ", remoteIntro.router.ShortString(),
+                    "; using the remote's intro on ", best->router.ShortString());
+            m_NextIntro = *best;
+            SwapIntros();
           }
         }
       }
@@ -515,6 +617,51 @@ namespace llarp
       }
       if (m_NextIntro.router.IsZero())
         return std::nullopt;
+      // android (call latency): our half of the round trip depends on which first hop our path to
+      // the intro relay takes (seen 0.16-0.5 s), and sends use the fastest ready path to it.  Upstream
+      // aimed every build at the pre-selected *next* intro, so the intro in use had one path.  Give
+      // it PathsPerIntro paths with different first hops, then build towards the next one as before.
+      // First a path to each of the ProbeIntros most promising intro relays (by the remote's
+      // advertised half), so HandlePathBuilt can compare whole round trips.
+      if (LatencyChoice())
+      {
+        constexpr size_t ProbeIntros = 3;
+        constexpr size_t PathsPerIntro = 3;
+        const auto now = Now();
+        auto pathsTo = [&](const RouterID& r) {
+          size_t n = 0;
+          ForEachPath([&](const path::Path_ptr& path) {
+            if (path->Endpoint() == r and (path->IsReady() or path->Status() == path::ePathBuilding))
+              ++n;
+          });
+          return n;
+        };
+        std::vector<Introduction> ranked;
+        for (const auto& intro : currentIntroSet.intros)
+          if (not intro.ExpiresSoon(now, IntroPreferLife) and not m_SilentIntros.count(intro.pathID)
+              and not m_Endpoint->SnodeBlacklist().count(intro.router))
+            ranked.push_back(intro);
+        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+          return IntroScore(a) < IntroScore(b);
+        });
+        std::set<RouterID> probed;
+        for (const auto& intro : ranked)
+        {
+          if (probed.size() >= ProbeIntros)
+            break;
+          if (not probed.insert(intro.router).second)
+            continue;
+          if (pathsTo(intro.router) == 0)
+          {
+            m_Endpoint->EnsureRouterIsKnown(intro.router);
+            return GetHopsAlignedToForBuild(intro.router, m_Endpoint->SnodeBlacklist());
+          }
+        }
+        if (not remoteIntro.router.IsZero()
+            and not remoteIntro.ExpiresSoon(now, path::intro_path_spread)
+            and pathsTo(remoteIntro.router) < PathsPerIntro)
+          return GetHopsAlignedToForBuild(remoteIntro.router, m_Endpoint->SnodeBlacklist());
+      }
       return GetHopsAlignedToForBuild(m_NextIntro.router, m_Endpoint->SnodeBlacklist());
     }
 
@@ -590,14 +737,35 @@ namespace llarp
       if (rotate and not remoteIntro.router.IsZero())
       {
         const Introduction* best = nullptr;
+        // android (call latency): the fastest other relay, not the newest; and stay (take a newer
+        // intro on the same relay below) when every other relay is clearly slower than this one,
+        // so a call on a fast intro is not moved to a slow one every rotation.
+        const bool byLatency = LatencyChoice();
+        llarp_time_t current = 0s;
+        for (const auto& intro : intros)
+          if (intro.router == remoteIntro.router and not intro.ExpiresSoon(now)
+              and (current == 0s or IntroScore(intro) < current))
+            current = IntroScore(intro);
         for (const auto& intro : intros)
         {
           if (intro.router == remoteIntro.router or intro.ExpiresSoon(now))
             continue;
           if (m_Endpoint->SnodeBlacklist().count(intro.router))
             continue;
-          if (not best or intro.expiresAt > best->expiresAt)
+          if (m_SilentIntros.count(intro.pathID))
+            continue;
+          if (not best
+              or (byLatency ? IntroScore(intro) < IntroScore(*best)
+                            : intro.expiresAt > best->expiresAt))
             best = &intro;
+        }
+        if (best and byLatency and current > 0s
+            and IntroScore(*best) > current + current / 4 + 50ms)
+        {
+          LogInfo(Name(), " rotation: staying on ", remoteIntro.router.ShortString(), " (",
+                  current.count(), " ms) over ", best->router.ShortString(), " (",
+                  IntroScore(*best).count(), " ms)");
+          best = nullptr;
         }
         if (best)
         {
@@ -648,7 +816,10 @@ namespace llarp
       if (m_NextIntro.router.IsZero())
         return false;
       if (shifted)
+      {
         lastShift = now;
+        m_SwapWanted = true;
+      }
       if (rebuild && !BuildCooldownHit(Now()))
         BuildOneAlignedTo(m_NextIntro.router);
       return success;
@@ -694,6 +865,7 @@ namespace llarp
       if (m_NextIntro.router == silent or m_NextIntro.router.IsZero())
         return false;  // no other intro to go to
       m_LastSilentShift = now;
+      m_SwapWanted = true;
       LogWarn(
           Name(),
           " nothing back for ",
@@ -732,6 +904,7 @@ namespace llarp
           // we have no more paths to this endpoint so we want to pivot off of it
           MarkCurrentIntroBad(Now());
           ShiftIntroRouter(endpoint);
+          m_SwapWanted = true;
           if (m_NextIntro.router != endpoint)
             BuildOneAlignedTo(m_NextIntro.router);
         }
@@ -755,6 +928,26 @@ namespace llarp
       path::Builder::Tick(now);
       if (ShouldKeepAlive(now))
         KeepAlive();
+      // android (call latency): say which route an active session uses and what it costs: our path
+      // to the remote's intro relay plus the remote's advertised path latency from there.
+      constexpr auto RouteLogInterval = 20s;
+      if (lastGoodSend > 0s and now - lastGoodSend < 30s and now - m_LastRouteLog >= RouteLogInterval
+          and not remoteIntro.router.IsZero())
+      {
+        m_LastRouteLog = now;
+        size_t n = 0;
+        ForEachPath([&](const path::Path_ptr& p) {
+          if (p->IsReady() and p->Endpoint() == remoteIntro.router)
+            ++n;
+        });
+        const auto path = GetPathByRouter(remoteIntro.router);
+        const auto ours = path ? path->intro.latency : 0s;
+        LogInfo(
+            Name(), " route: intro ", remoteIntro.router.ShortString(), " remote ",
+            remoteIntro.latency.count(), " ms + ours ", ours.count(), " ms = ~",
+            (remoteIntro.latency + ours).count(), " ms rtt; ", n, " path(s) to it, ",
+            currentIntroSet.intros.size(), " intros");
+      }
     }
 
     bool

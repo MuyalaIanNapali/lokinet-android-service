@@ -125,6 +125,35 @@ namespace llarp
       return m_state->m_PendingServiceLookups.find(addr) != m_state->m_PendingServiceLookups.end();
     }
 
+
+    // android (call latency): see RegenAndPublishIntroSet.  LOKINET_FAST_INTROS=0 turns it off.
+    static constexpr size_t MinFastIntros = 2;
+    static constexpr size_t MaxSlowExtra = 2;
+
+    static bool
+    FastIntros()
+    {
+      static const bool on = [] {
+        const char* e = std::getenv("LOKINET_FAST_INTROS");
+        return not(e and e[0] == '0');
+      }();
+      return on;
+    }
+
+    /// slower than twice the best and 200 ms more than it
+    template <typename Intros>
+    static llarp_time_t
+    FastIntroCutoff(const Intros& intros)
+    {
+      llarp_time_t best = 0s;
+      for (const auto& i : intros)
+        if (i.latency > 0s and (best == 0s or i.latency < best))
+          best = i.latency;
+      if (best == 0s)
+        return 1h;
+      return std::max(best * 2, best + 200ms);
+    }
+
     void
     Endpoint::RegenAndPublishIntroSet()
     {
@@ -146,6 +175,29 @@ namespace llarp
             " because we couldn't get enough valid introductions");
         BuildOne();
         return;
+      }
+      // android (call latency): a client's round trip includes our path from the intro relay, and
+      // path latencies here range from ~0.2 s to over 1.5 s.  Publish only the fast ones (keeping at
+      // least MinFastIntros); ShouldBuildMore builds replacements for the slow paths.
+      if (FastIntros() and intros.size() > MinFastIntros)
+      {
+        const auto cut = FastIntroCutoff(intros);
+        std::vector<Introduction> byLatency{intros.begin(), intros.end()};
+        std::sort(byLatency.begin(), byLatency.end(), [](const auto& a, const auto& b) {
+          return (a.latency > 0s ? a.latency : 1h) < (b.latency > 0s ? b.latency : 1h);
+        });
+        size_t kept = 0;
+        for (const auto& intro : byLatency)
+        {
+          if (kept >= MinFastIntros and (intro.latency == 0s or intro.latency > cut))
+          {
+            LogInfo(Name(), " not publishing the intro on ", intro.router.ShortString(), " (",
+                    intro.latency.count(), " ms; cut-off ", cut.count(), " ms)");
+            intros.erase(intro);
+          }
+          else
+            ++kept;
+        }
       }
 
       introSet().supportedProtocols.clear();
@@ -789,6 +841,17 @@ namespace llarp
         return true;
       }
     };
+
+    void
+    Endpoint::SetPublishIntroSet(bool on)
+    {
+      if (m_PublishIntroSet == on)
+        return;
+      m_PublishIntroSet = on;
+      LogInfo(Name(), on ? " now publishing our introset" : " no longer publishing our introset");
+      if (on)
+        RegenAndPublishIntroSet();
+    }
 
     void
     Endpoint::IntroSetPublishFail()
@@ -1627,7 +1690,7 @@ namespace llarp
       static constexpr size_t RequestsPerLookup = 2;
 
       // add response hook to list for address.
-      m_state->m_PendingServiceLookups.emplace(remote, hook);
+      const auto hookItr = m_state->m_PendingServiceLookups.emplace(remote, hook);
 
       auto& sessions = m_state->m_RemoteSessions;
       {
@@ -1645,7 +1708,21 @@ namespace llarp
       }
       /// check replay filter
       if (not m_IntrosetLookupFilter.Insert(remote))
+      {
+        // android (G27, direct calls): a repeat within 5 s is folded into the lookup in flight.  If
+        // there is none (the last one already failed) and no session that may still become ready,
+        // nothing would ever answer this hook: the caller waited out its own deadline (30 s for
+        // lokinet_udp_establish).  Fail it now so the caller can retry after the filter window.
+        const bool inFlight = std::any_of(
+            m_state->m_PendingLookups.begin(), m_state->m_PendingLookups.end(),
+            [&remote](const auto& item) { return item.second->IsFor(remote); });
+        if (not inFlight and sessions.count(remote) == 0)
+        {
+          m_state->m_PendingServiceLookups.erase(hookItr);
+          hook(remote, nullptr);
+        }
         return true;
+      }
 
       const auto paths = GetManyPathsWithUniqueEndpoints(this, NumParallelLookups);
 
@@ -2182,7 +2259,26 @@ namespace llarp
     {
       if (BuildCooldownHit(now))
         return false;
-      const auto requiredPaths = std::max(numDesiredPaths, path::min_intro_paths);
+      auto requiredPaths = std::max(numDesiredPaths, path::min_intro_paths);
+      // android (call latency): paths too slow to publish (RegenAndPublishIntroSet) don't count;
+      // build up to MaxSlowExtra more so the slow ones can be left to expire.
+      if (FastIntros() and m_PublishIntroSet)
+      {
+        std::set<Introduction> live;
+        ForEachPath([&](const path::Path_ptr& p) {
+          if (p->IsReady())
+            live.insert(p->intro);
+        });
+        if (live.size() > MinFastIntros)
+        {
+          const auto cut = FastIntroCutoff(live);
+          size_t slow = 0;
+          for (const auto& i : live)
+            if (i.latency > cut)
+              ++slow;
+          requiredPaths += std::min(slow, MaxSlowExtra);
+        }
+      }
       if (NumInStatus(path::ePathBuilding) >= requiredPaths)
         return false;
       return NumPathsExistingAt(now + (path::default_lifetime - path::intro_path_spread))

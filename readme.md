@@ -54,21 +54,37 @@ The default is 2 hops. Requests and events are one JSON object per line:
 |---|---|
 | `tcp` | Open (or reuse) a local TCP port that tunnels to `host:port` on a `.loki` address |
 | `udp` | Open (or reuse) a local UDP relay port to `host:port` |
+| `udp_peer` | Open (or reuse) a direct UDP relay to another client, for calls (see below) |
 | `close` | Close a tunnel |
 | `status` | Report readiness and tunnels |
 | `network_changed` | Tell Lokinet the device's network changed (calls `lokinet_network_changed`) |
 
-The helper sends a `hello` event (with `protocol` and `version`, currently
-`0.9.16-android.1`), then `state` events (`bootstrapping`, `ready`, or `failed` if not ready
+The helper sends a `hello` event (with `protocol`, `version`, currently
+`0.9.16-android.1`, and `features`, currently `["udp_peer"]`), then `state` events (`bootstrapping`, `ready`, or `failed` if not ready
 after 300 s). Each request carries an integer `id` and gets a reply with `ok` and, on failure,
 `error` and `message`. Concurrent requests for the same destination share one
 tunnel. Closing stdin makes it exit. The full contract (fields, errors, lifecycle) lives with
 the app that uses it.
 
+**Direct peer relay (`udp_peer`).** `{"id":7,"op":"udp_peer","host":"<peer>.loki","port":5000}`
+replies `{"id":7,"ok":true,"local_port":40125,"role":"caller"}`:
+- **Ports:** both clients open `udp_peer` to each other with the same `port`, which must be below
+  10000. Each then binds that Lokinet UDP port, accepting flows only from the other's address.
+- **The app's socket:** the app sends to `127.0.0.1:local_port`, and replies go to the newest
+  local source port that sent there. Up to 32 packets that arrive before the app has sent
+  anything are queued.
+- **Roles:** only the client with the lower `.loki` address dials (`role: caller`). The other
+  answers (`answerer`), and publishes its introset while any answerer relay is open, so the
+  caller can find it.
+- **Ending it:** `close` with the `local_port` ends the relay; the answerer stops publishing when
+  its last relay closes. A `port` already in use gets the error `busy`.
+- **Why:** a call goes phone → phone (3 relays each way) instead of phone → SNApp → phone (6).
+
 ## C API
 
 The upstream embedded API (`include/lokinet/*.h`: context, streams, UDP, address) plus these
-functions, all to be called before `lokinet_context_start()` except `lokinet_network_changed`:
+functions, all to be called before `lokinet_context_start()` except `lokinet_network_changed` and
+`lokinet_set_reachable`:
 
 | Function | Purpose |
 |---|---|
@@ -77,13 +93,17 @@ functions, all to be called before `lokinet_context_start()` except `lokinet_net
 | `lokinet_set_router_connections(min, max, ctx)` | Number of relays to keep links with |
 | `lokinet_set_keyfile(path, ctx)` | Persistent identity. Servers and tests only; clients stay ephemeral |
 | `lokinet_network_changed(ctx)` | Drop links bound to the old network and rebuild; any thread |
+| `lokinet_set_reachable(on, ctx)` | Start or stop publishing this client's introset; after start, any thread |
 
 Environment switches, for tests (defaults shown): `LOKINET_INLINE_WORK=1` (crypto on the event
 loop), `LOKINET_FRAME_MAC=1` (offer session MACs), `LOKINET_INTRO_ROTATE=1` (move to another
 intro relay at each rotation), `LOKINET_PUBLISH_INTROSET=0` (a client does not publish its own
 introset; set to 1 for one that must be reachable by address), `LOKINET_KEEP_DEAD_PATHS=1` (keep a
 timed-out path until expiry so it can reanimate), `LOKINET_SILENT_INTRO_SHIFT=1` (leave an intro
-that has gone silent for 15 s). Test only: `LOKINET_TEST_ABANDON_PATH=N` (the daemon abandons its
+that has gone silent for 15 s), `LOKINET_LATENCY_CHOICE=1` (choose the remote's intros by their
+advertised latency; stay on a fast one at rotation), `LOKINET_FAST_INTROS=1` (a publishing endpoint
+leaves out intros slower than twice its best and 200 ms more, keeping at least 2, and builds
+replacements). Test only: `LOKINET_TEST_ABANDON_PATH=N` (the daemon abandons its
 last data path every N s).
 
 ## The server patch
@@ -109,6 +129,8 @@ To apply the patch to another checkout of the same commit by hand:
 - `tools/light-test.sh OUTDIR`: SNApp start, e2e, and an outage-recovery test, with a network
   watchdog.
 - `tools/pair-test.sh PROBE`: two embedded instances talking over mainnet.
+- `tools/call-latency.py snapp|direct ...`: call-rate UDP round trip and loss, through the SNApp
+  or directly between two clients (`udp_peer`).
 - Others (CPU, battery, sleep, WebSocket, TURN, push, UDP traces) are in `tools/`, each with a
   usage header.
 
@@ -118,6 +140,9 @@ To apply the patch to another checkout of the same commit by hand:
   each side; the SNApp's location is protected by its own paths.
 - **Client identity:** clients use a fresh, ephemeral `.loki` identity per run and, by default,
   do not publish it. Only servers should persist keys (`lokinet_set_keyfile`).
+- **Direct calls:** with `udp_peer`, the two clients learn each other's ephemeral `.loki` address,
+  and the answerer's introset is public while the relay is open. Each side keeps its own paths,
+  so neither learns the other's IP.
 - **Frame MACs:** between two patched peers, frames inside an established session are
   authenticated with an HMAC keyed from the session key instead of an Ed25519 signature on
   every packet. Session set-up is still signed. Unpatched peers keep getting signed frames.

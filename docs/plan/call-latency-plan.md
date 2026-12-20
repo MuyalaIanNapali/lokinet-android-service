@@ -1,4 +1,4 @@
-# Call latency plan (2026-12-20)
+# Call latency plan (2026-12-20; steps 1, 2 and 3A done on the Lokinet side, see "Status" at the end)
 
 Issue: `ISSUE-call-latency.md`. A 1:1 call between two phones has a round trip of about **1,030 ms**
 with 4–5 % loss. The target is under 400 ms one way (under 800 ms round trip) as a minimum, and
@@ -7,14 +7,17 @@ ideally under 300 ms round trip.
 ## Where the time goes
 
 **The route.** Audio goes from phone A to the TURN server on the SNApp, then from the SNApp to phone B.
-Each of those two legs crosses one client path (2 relays) and one SNApp path (2 relays):
+A client's 2-hop path to a SNApp ends *at* the SNApp's intro relay I, which is also the last hop
+of the SNApp's own 2-hop path:
 
 ```
-phone A → C1 → C2 ─→ I(=S2) → S1 → SNApp/TURN → S1' → S2' ─→ C2' → C1' → phone B
-          client path     SNApp path                SNApp path     client path
+phone A → C1 → I ← S1 ← SNApp/TURN → S1' → I' ← C1' ← phone B
+          client path  SNApp path     SNApp path  client path
 ```
 
-So one way, the call crosses **8 relays and 10 links**, and a round trip crosses 20 links. The
+(Correction: the first version of this plan counted 4 relays per leg; it is 3.) So one way, the
+call crosses **6 relays**. Each leg's round trip is our path's latency to I plus the SNApp's path
+latency from I, which the SNApp advertises in the intro. The
 issue's numbers fit this: each leg's round trip (410 ms and 620 ms) adds up to the call's 1,030 ms,
 and TURN adds nothing measurable.
 
@@ -102,10 +105,10 @@ These are the only ways to reach about 400 ms or less, and each one trades somet
 
 | Option | Relays one way | Expected call RTT | Cost |
 |---|---|---|---|
-| Today | 8 | ~1.0 s | — |
-| A. Phone to phone over Lokinet (no TURN leg) | 4 | ~0.4–0.6 s (~0.35 s with step 2) | Bigger change, see below |
-| B. SNApp on 1 hop | 6 | ~0.75 s (~0.6 s with step 2) | Its intro relays learn the server's IP |
-| C. Client on 1 hop (calls only or always) | 6, or 4 with B | ~0.75 s / ~0.5 s | The first relay sees both the phone's IP and which intro it talks to; weaker client anonymity |
+| Today | 6 | ~1.0 s | — |
+| A. Phone to phone over Lokinet (no TURN leg) | 3 | ~0.4 s (measured, see Status) | Bigger change, see below |
+| B. SNApp on 1 hop | 4 | ~0.75 s | Its intro relays learn the server's IP |
+| C. Client on 1 hop (calls only or always) | 4, or 2 with B | ~0.75 s / ~0.5 s | The first relay sees both the phone's IP and which intro it talks to; weaker client anonymity |
 
 **A, direct calls (recommended).** Phone A sends straight to phone B's `.loki` address instead of
 through TURN on the SNApp:
@@ -142,3 +145,67 @@ a requirement. **C** goes against the 2/2-hops decision (R10), and I'd only cons
 3. **Decisions for you, before step 3:**
    - Should I design direct calls (A) with the app?
    - Is the server's IP allowed to be known to its intro relays (B)?
+
+## Status (2026-12-20)
+
+**Step 1 (logging)** is done. Every 20 s, an active session logs `route: intro X remote R ms + ours O
+ms = ~T ms rtt; N path(s) to it`. The estimate matched the measured call-rate round trip to within
+a few ms (624/624, 529/536).
+
+**Step 2 (client and SNApp)** is done, each part behind a switch:
+- **Choose intros by latency (`LOKINET_LATENCY_CHOICE`):** the client probes the 3 intro relays
+  with the lowest advertised latency, one path each. It moves when another relay's *whole* round
+  trip is lower by 15 % and 50 ms, then keeps 3 paths to the chosen intro with different first
+  hops, and sends on the fastest. Rotation stays on a fast intro rather than moving to a much
+  slower one.
+- **Two upstream behaviours fixed along the way:**
+  - **Constant moving:** the session moved to the pre-selected "next" intro whenever a path to it
+    was built, so it left the fastest intro about 20 s into every session.
+  - **Wrong intro:** with no path to the current intro, it took the intro of one of *our* paths,
+    so frames went to the wrong path.
+- **SNApp publishes only fast intros (`LOKINET_FAST_INTROS`):** it leaves out intros slower than
+  twice its best and 200 ms more, keeps at least 2, and builds up to 2 replacements.
+
+**Step 3 option A (direct calls)** is done on the Lokinet side: the helper's `udp_peer` op and
+`lokinet_set_reachable()`. Two problems turned up in testing:
+- **Crossing sessions:** if both sides dial, each refuses the other's inbound session. So only the
+  lower address dials.
+- **Stuck repeat lookups:** a repeat introset lookup within 5 s was silently folded into a lookup
+  that had already failed, so the dial waited 30 s. It now fails at once, and the helper retries
+  after 6 s.
+
+The app side is described in the note handed to the app.
+
+**Measured** on the laptop's Wi-Fi: 160-byte packets every 20 ms for 3 minutes, against the test
+SNApp, median round trip per run:
+
+| Route | Runs | Median per run | Average |
+|---|---|---|---|
+| One leg via the SNApp, old choice | 6 | 477–898 ms | ~650 ms |
+| One leg via the SNApp, latency choice | 6 | 464–541 ms | ~496 ms |
+| Direct client to client (`udp_peer`) | 3 | 325–455 ms | ~400 ms |
+
+A call through the SNApp is two legs: about 1.3 s before and 1.0 s now on this laptop. A direct
+call is one client-to-client round trip, about 0.4 s. Loss was 0–2.6 % in steady state. Some runs
+had a set-up gap (direct: up to 22–38 s before the caller found the answerer; being worked on) or
+a few seconds of spikes from relay link timeouts.
+
+**Regression (daemon 0f54bd9130ce, arm64 helper 49315eaedc02):** all builds had 0 warnings.
+- **Light regression:** e2e 7 of 7 and outage, both passed.
+- **Direct runs:** release ×2 had 10.1 % and 1.7 % loss, both at about 510–530 ms median. The
+  loss in the first came in the first 30 s, plus jitter bursts. ASan ×1 had 0.1 % loss and 0
+  reports.
+- **Via the new SNApp ×2:** 600 ms and 499 ms median, loss 1.9 % and 0.4 %. The SNApp left out
+  intros of 566–923 ms.
+- **Other checks, all passed:** ASan freeze 6 of 6 with 0 reports; WebSocket; concurrency; push.
+- **Issue D (abandon every 120 s, shift only):** 5 shifts, 0 connections lost.
+- **Redmi, 20 minutes:** 40 of 40 heartbeats, 38 of 38 requests, route about 416 ms.
+
+The direct dial now connects within 1.3–2.5 s; the first try fails fast if the answerer isn't
+published yet.
+
+**Open:**
+- **Phones:** not yet measured, which needs the app's changes for direct calls.
+- **Jitter:** bursts of 1–2 s round trip lasting a few seconds, with the route unchanged.
+  Queueing at a relay or in the link; not investigated.
+- **Option B:** still the owner's decision.
