@@ -51,6 +51,10 @@ namespace llarp
         if (path->SendRoutingMessage(*msg, r))
         {
           lastGoodSend = r->Now();
+          // android (issue D): start of the current unanswered stretch
+          if (firstSendSinceInbound == 0s
+              or firstSendSinceInbound <= m_Endpoint->ConvoTagLastRecv(currentConvoTag))
+            firstSendSinceInbound = lastGoodSend;
           flushpaths.emplace(path);
           m_Endpoint->ConvoTagTX(msg->T.T);
           const auto rtt = (path->intro.latency + remoteIntro.latency) * 2;

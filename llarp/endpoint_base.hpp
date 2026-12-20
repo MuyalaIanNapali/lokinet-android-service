@@ -151,6 +151,15 @@ namespace llarp
     virtual void
     ForgetConvoTag(service::ConvoTag)
     {}
+
+    /// android (issue D): the session behind this convo tag looks silent; ask it to move to
+    /// another of the remote's intros.  Returns true if it moved, so the caller can wait a little
+    /// longer before declaring the session dead.
+    virtual bool
+    NudgeSilentSession(service::ConvoTag)
+    {
+      return false;
+    }
   };
 
 }  // namespace llarp

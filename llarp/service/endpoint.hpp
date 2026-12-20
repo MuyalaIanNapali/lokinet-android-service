@@ -398,6 +398,13 @@ namespace llarp
       void
       ForgetConvoTag(ConvoTag tag) override;
 
+      bool
+      NudgeSilentSession(ConvoTag tag) override;
+
+      /// last time we received on this convo tag (0 if unknown)
+      llarp_time_t
+      ConvoTagLastRecv(const ConvoTag& tag) const;
+
       void
       ConvoTagTX(const ConvoTag& remote) override;
 
@@ -565,6 +572,9 @@ namespace llarp
 
      private:
       llarp_time_t m_LastIntrosetRegenAttempt = 0s;
+      // test hook (issue D), see Endpoint::Tick
+      std::weak_ptr<path::Path> m_LastDataPath;
+      llarp_time_t m_LastTestAbandon = 0s;
 
      protected:
       void

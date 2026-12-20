@@ -334,6 +334,10 @@ namespace llarp::quic
         auto exp = ngtcp2_conn_get_idle_expiry(conn);
         if (exp >= now_ts || conn.draining)
           continue;
+        // android (issue D): say which check ended the connection.  The tunnel's liveness probe
+        // logs its own line; this is the plain idle timeout (no packet from the peer for the
+        // negotiated idle period: 30 s on clients).
+        LogWarn("QUIC connection ", conn.base_cid, " idle timeout: nothing from the peer; closing");
         conn.idle_expired = true;
         start_draining(conn);
       }

@@ -46,7 +46,7 @@ publish intro set because we only have 1 paths, but need 2"). The laptop's netwo
 that time (its default route was the phone's USB tethering, on the phone's Wi-Fi), so this may be the
 network, or A's load, and not a defect. The laptop's memory also ran low at 18:56 UTC.
 
-## D. The tunnel drops ("peer silent") every few minutes on phones (2026-12-19; cause found 2026-12-20, fix planned)
+## D. The tunnel drops ("peer silent") every few minutes on phones (2026-12-19; cause found and fixed 2026-12-20)
 
 Found in the app's session with the 18:20 helpers (tree e7ef374, protocol 0.9.16-android.1, default 2 client
 hops) and daemon 0dfcf5c60676 on the app's dev SNApp (2 hops), on two phones on the same home Wi-Fi:
@@ -146,6 +146,41 @@ expected: it needs a SNApp path death followed by a client choosing that intro w
   "no path for downstream message".
 - Fix 1 needs the daemon redeployed on the SNApp; fix 2 needs the helpers. They work independently, so
   either side alone helps.
+
+### Fix as built (2026-12-20)
+
+1. **Daemon, keep dead paths** (`llarp/path/path.cpp`): a path that fails the liveness check stays (state
+   `timeout`, not used for sending) until its 20-min expiry and keeps sending a latency test every 20 s;
+   any reply or inbound traffic moves it back to `established` ("reanimated"). `LOKINET_KEEP_DEAD_PATHS=0`
+   restores upstream (delete 45 s after the last receive).
+2. **Client, silent-intro shift** (`llarp/service/outbound_context.cpp`): if we have sent since the
+   session's last receive (per convo tag, `Session::lastRecv`) and 15 s pass with nothing back, the client
+   moves to an intro on another relay and keeps the convo tag. Remembered silent intros are skipped for
+   5 min; a second silence after a shift moves on after 8 s. When the QUIC liveness probe (6 s) would
+   close the connection, it first asks the session to shift ("nudge") and waits 10 s more.
+   `LOKINET_SILENT_INTRO_SHIFT=0` turns it off. 10 s was too short: ACK-only sends get no reply, so it
+   gave false shifts.
+3. **Logs:** the QUIC idle timeout, the probe and the shift each log their own warning line.
+4. **Test switch** `LOKINET_TEST_ABANDON_PATH=N` (daemon, tests only): every N s the SNApp abandons the
+   path its last inbound data came on, without telling the relay.
+
+**A/B (SNApp abandons the client's path every 120 s, 10 min per case, host client):**
+
+| Daemon keeps dead paths | Client shifts | Result |
+|---|---|---|
+| no | no | **5 of 5 abandons dropped the connection** (4 probe, 1 idle timeout): bug reproduced |
+| yes | no | 0 drops, 5 reanimations |
+| no | yes (final) | 0 drops in 10 abandons over 2 runs; 8–15 s stalls |
+| yes | yes (final) | 0 drops, 0–2 shifts |
+
+Normal 15 min runs with both fixes: 30/30 heartbeats, 31/31 GETs, 1 shift.
+
+**Regression (daemon 7a6f65deb6e8, helpers arm64 3110a51d3a48):** all builds 0 warnings; e2e 7 of 7;
+outage PASS; Redmi e2e 7 of 7; ASan freeze 6 of 6, 0 reports; WebSocket, concurrency and push PASS;
+Redmi tunnel-hold 20 min 39/39 heartbeats, 35/35 GETs, 1 shift, 0 nudges.
+
+**Not yet done:** the 1–2 h run of the app on both phones against the dev SNApp (needs the new daemon
+there and the new helpers in the app).
 
 **Related, not covered:** the "Poor connection" indicator during the video call. Packets lost on a dead
 intro would look like that, so re-check it after the fixes with a call-rate UDP trace through the dev SNApp.

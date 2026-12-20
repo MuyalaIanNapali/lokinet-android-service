@@ -737,8 +737,6 @@ namespace llarp::quic
   TunnelManager::probe_if_quiet(uint16_t pseudo_port)
   {
     static constexpr auto ProbeQuietAfter = 3s;
-    static constexpr auto ProbeTimeout = 6s;
-    static constexpr auto ProbeDrain = 250ms;  // below any onion round trip measured (357 ms min)
     auto it = client_tunnels_.find(pseudo_port);
     if (it == client_tunnels_.end() or not it->second.client or it->second.probing)
       return;
@@ -751,8 +749,23 @@ namespace llarp::quic
     if (conn->get_streams_available() <= 0)
       return;  // the new connection has to wait for a stream, so nothing will be sent: no verdict
     it->second.probing = true;
+    arm_probe(pseudo_port, since, conn, false);
+  }
+
+  void
+  TunnelManager::arm_probe(
+      uint16_t pseudo_port,
+      std::chrono::steady_clock::time_point since,
+      std::weak_ptr<Connection> weak,
+      bool nudged)
+  {
+    static constexpr auto ProbeTimeout = 6s;
+    // After moving the session to another intro, QUIC has to resend over it, and its retransmit
+    // timer has backed off during the silence, so allow longer.
+    static constexpr auto NudgedTimeout = 10s;
+    static constexpr auto ProbeDrain = 250ms;  // below any onion round trip measured (357 ms min)
     service_endpoint_.Loop()->call_later(
-        ProbeTimeout, [this, pseudo_port, since, weak = std::weak_ptr<Connection>{conn}] {
+        nudged ? NudgedTimeout : ProbeTimeout, [this, pseudo_port, since, weak = std::move(weak), nudged] {
           auto it = client_tunnels_.find(pseudo_port);
           if (it == client_tunnels_.end())
             return;
@@ -765,11 +778,29 @@ namespace llarp::quic
           if (conn->last_progress >= since or conn->last_rx >= since + ProbeDrain or conn->closing
               or conn->draining)
             return;
+          // android (issue D): the remote may just have stopped receiving on the intro we use
+          // (e.g. a SNApp that dropped that path).  Ask the session to move to another intro and
+          // give it one more ProbeTimeout before declaring the connection lost.
+          if (not nudged and it->second.convo
+              and service_endpoint_.NudgeSilentSession(*it->second.convo))
+          {
+            LogWarn(
+                "quic tunnel :",
+                pseudo_port,
+                ": no reply from the remote within ",
+                ProbeTimeout.count(),
+                "s; moved the session to another intro, waiting ",
+                NudgedTimeout.count(),
+                "s more");
+            it->second.probing = true;
+            arm_probe(pseudo_port, since, conn, true);
+            return;
+          }
           LogWarn(
               "quic tunnel :",
               pseudo_port,
               ": no reply from the remote within ",
-              ProbeTimeout.count(),
+              (ProbeTimeout + (nudged ? NudgedTimeout : 0s)).count(),
               "s after a quiet period; treating the connection as lost");
           conn->close_peer_silent();
         });

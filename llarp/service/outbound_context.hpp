@@ -172,6 +172,15 @@ namespace llarp
       uint16_t m_BuildFails = 0;
       llarp_time_t m_LastInboundTraffic = 0s;
       bool m_GotInboundTraffic = false;
+      llarp_time_t m_LastSilentShift = 0s;  // android (issue D)
+      std::unordered_map<PathID_t, llarp_time_t> m_SilentIntros;  // android (issue D)
+
+     public:
+      /// android (issue D): move off an intro the remote has stopped answering on
+      bool
+      ShiftSilentIntro(llarp_time_t now, bool nudged);
+
+     private:
       bool generatedIntro = false;
       bool sentIntro = false;
       /// Finding G23: when the intro was sent, and how often it was re-sent for want of a reply

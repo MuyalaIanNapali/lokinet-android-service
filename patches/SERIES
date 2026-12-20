@@ -1,6 +1,6 @@
 # base: 72902c93af89b8b0eedb698318a8ec9237fa46a1
-# generated: 2026-12-19T15:27:22Z
-# sha256: 924d68e951ccb0685def968834186a5ff09444445538e8e128dc73341ab644f2
+# generated: 2026-12-20T00:21:25Z
+# sha256: d9cc70fde70303353ce93147fe8f97edc92c82627b01f23dbe521b9ff9080216
 M external/ngtcp2/lib/ngtcp2_conn.c
 M include/lokinet/lokinet_context.h
 M include/lokinet/lokinet_udp.h
@@ -24,6 +24,7 @@ M llarp/net/net_int.hpp
 M llarp/net/sock_addr.hpp
 M llarp/nodedb.cpp
 M llarp/path/path.cpp
+M llarp/path/path.hpp
 M llarp/path/path_context.cpp
 M llarp/path/pathbuilder.cpp
 M llarp/quic/client.cpp
@@ -54,6 +55,7 @@ M llarp/service/outbound_context.hpp
 M llarp/service/protocol.cpp
 M llarp/service/protocol.hpp
 M llarp/service/sendcontext.cpp
+M llarp/service/sendcontext.hpp
 M llarp/service/session.hpp
 M llarp/util/thread/annotations.hpp
 M llarp/util/time.cpp

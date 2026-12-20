@@ -81,7 +81,10 @@ functions, all to be called before `lokinet_context_start()` except `lokinet_net
 Environment switches, for tests (defaults shown): `LOKINET_INLINE_WORK=1` (crypto on the event
 loop), `LOKINET_FRAME_MAC=1` (offer session MACs), `LOKINET_INTRO_ROTATE=1` (move to another
 intro relay at each rotation), `LOKINET_PUBLISH_INTROSET=0` (a client does not publish its own
-introset; set to 1 for one that must be reachable by address).
+introset; set to 1 for one that must be reachable by address), `LOKINET_KEEP_DEAD_PATHS=1` (keep a
+timed-out path until expiry so it can reanimate), `LOKINET_SILENT_INTRO_SHIFT=1` (leave an intro
+that has gone silent for 15 s). Test only: `LOKINET_TEST_ABANDON_PATH=N` (the daemon abandons its
+last data path every N s).
 
 ## The server patch
 

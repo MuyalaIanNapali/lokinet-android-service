@@ -267,6 +267,10 @@ namespace llarp
       void
       EnterState(PathStatus st, llarp_time_t now);
 
+      /// test hook (issue D): fail this path locally as if its liveness check had timed out
+      void
+      TestAbandon(llarp_time_t now);
+
       llarp_time_t
       ExpireTime() const
       {

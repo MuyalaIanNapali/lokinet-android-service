@@ -45,6 +45,8 @@ namespace llarp
       llarp_time_t lastGoodSend = 0s;
       const llarp_time_t createdAt;
       llarp_time_t sendTimeout = path::build_timeout;
+      /// android (issue D): first successful send since we last received on the convo (0 = none)
+      llarp_time_t firstSendSinceInbound = 0s;
       llarp_time_t connectTimeout = path::build_timeout * 2;
       llarp_time_t shiftTimeout = (path::build_timeout * 5) / 2;
       llarp_time_t estimatedRTT = 0s;

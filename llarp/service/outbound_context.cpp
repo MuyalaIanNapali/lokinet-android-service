@@ -165,8 +165,13 @@ namespace llarp
     {
       const auto now = Now();
       Introduction selectedIntro{};
+      // android (issue D): skip intros we recently found silent
+      for (auto itr = m_SilentIntros.begin(); itr != m_SilentIntros.end();)
+        itr = now - itr->second > 5min ? m_SilentIntros.erase(itr) : std::next(itr);
       for (const auto& intro : currentIntroSet.intros)
       {
+        if (m_SilentIntros.count(intro.pathID))
+          continue;
         if (intro.expiresAt > selectedIntro.expiresAt and intro.router != r)
         {
           selectedIntro = intro;
@@ -402,6 +407,7 @@ namespace llarp
         }
       }
 
+      ShiftSilentIntro(now, false);
       if (m_GotInboundTraffic and m_LastInboundTraffic + sendTimeout <= now)
       {
         // timeout on other side
@@ -646,6 +652,64 @@ namespace llarp
       if (rebuild && !BuildCooldownHit(Now()))
         BuildOneAlignedTo(m_NextIntro.router);
       return success;
+    }
+
+    // android (issue D): give up on a silent intro well before the QUIC idle timeout (30 s).
+    // Upstream only did so after sendTimeout (40 s) without inbound traffic, so when the remote
+    // stopped receiving on our intro (e.g. a SNApp that had dropped that path) the tunnel's QUIC
+    // connection timed out first and the whole session was dropped.  A live remote answers within
+    // SilentIntroTimeout: some of our sends are only ACKs, which get no reply, but the QUIC
+    // keep-alive pings within 10 s of them and its reply takes 1-3 s (10 s here gave false
+    // shifts).  `nudged`: the tunnel's liveness probe already found no reply (6 s), so move now.
+    // Moving keeps the convo tag, so the QUIC connection survives the switch.
+    // LOKINET_SILENT_INTRO_SHIFT=0 turns this off.
+    bool
+    OutboundContext::ShiftSilentIntro(llarp_time_t now, bool nudged)
+    {
+      static constexpr auto SilentIntroTimeout = 15s;
+      // already moved during this silence and still nothing: the new intro may be dead too
+      static constexpr auto SilentAgainTimeout = 8s;
+      static constexpr auto MinShiftInterval = 5s;
+      static const bool enabled = [] {
+        const char* e = std::getenv("LOKINET_SILENT_INTRO_SHIFT");
+        return not(e and e[0] == '0');
+      }();
+      if (not enabled or not ReadyToSend() or remoteIntro.router.IsZero())
+        return false;
+      const auto lastRecv = m_Endpoint->ConvoTagLastRecv(currentConvoTag);
+      if (lastRecv == 0s or firstSendSinceInbound == 0s or firstSendSinceInbound <= lastRecv)
+        return false;  // nothing unanswered
+      const bool again = m_LastSilentShift > lastRecv;
+      if (nudged)
+      {
+        if (now - m_LastSilentShift < MinShiftInterval)
+          return true;  // just moved for this silence: the caller should wait for the new intro
+      }
+      else if (again ? now - m_LastSilentShift < SilentAgainTimeout
+                     : now - firstSendSinceInbound < SilentIntroTimeout)
+        return false;
+      const RouterID silent = remoteIntro.router;
+      m_SilentIntros[remoteIntro.pathID] = now;
+      ShiftIntroRouter(silent);
+      if (m_NextIntro.router == silent or m_NextIntro.router.IsZero())
+        return false;  // no other intro to go to
+      m_LastSilentShift = now;
+      LogWarn(
+          Name(),
+          " nothing back for ",
+          (now - firstSendSinceInbound).count(),
+          " ms via the intro on ",
+          silent,
+          nudged ? " (tunnel probe)" : "",
+          "; moving to the intro on ",
+          m_NextIntro.router);
+      UpdateIntroSet();
+      MarkCurrentIntroBad(now);
+      if (GetPathByRouter(m_NextIntro.router))
+        SwapIntros();
+      else if (not BuildCooldownHit(now))
+        BuildOneAlignedTo(m_NextIntro.router);
+      return true;
     }
 
     void

@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "path.hpp"
 
 #include <llarp/exit/exit_messages.hpp>
@@ -428,6 +429,38 @@ namespace llarp
       return true;
     }
 
+    // android (issue D): a path that fails the liveness check (no latency reply for alive_timeout)
+    // used to be deleted 45 s after its last receive.  The relay at the far end keeps its half for
+    // the path's whole lifetime, and on a SNApp the intro on that path stays in the introsets
+    // clients have cached, so a client could move onto it minutes later and have every packet
+    // dropped here ("no path for downstream message") until its QUIC connection timed out.  Keep
+    // a timed-out path until its normal expiry instead: not used for sending, not published, but
+    // still accepting traffic, and re-tested so it comes back if the far end answers again.
+    // LOKINET_KEEP_DEAD_PATHS=0 restores the old behaviour.
+    static bool
+    KeepDeadPaths()
+    {
+      static const bool keep = [] {
+        const char* e = std::getenv("LOKINET_KEEP_DEAD_PATHS");
+        return not(e and e[0] == '0');
+      }();
+      return keep;
+    }
+
+    void
+    Path::TestAbandon(llarp_time_t now)
+    {
+      // Test hook (issue D): treat this path as having failed its liveness check with no traffic
+      // for longer than the old reanimation window, without telling the far end.
+      if (_status != ePathEstablished)
+        return;
+      LogWarn(Name(), " test: abandoning this path locally");
+      EnterState(ePathTimeout, now);
+      m_LastRecvMessage = now - 46s;
+      m_LastLatencyTestTime = now;
+      m_LastLatencyTestID = 0;
+    }
+
     void
     Path::Tick(llarp_time_t now, AbstractRouter* r)
     {
@@ -477,6 +510,13 @@ namespace llarp
           r->routerProfiling().MarkPathFail(this);
           EnterState(ePathTimeout, now);
         }
+      }
+      // android (issue D): keep testing a kept timed-out path; a reply reanimates it.
+      if (_status == ePathTimeout and KeepDeadPaths()
+          and now - m_LastLatencyTestTime >= path::latency_interval)
+      {
+        SendLatencyMessage(r);
+        return;
       }
       if (_status == ePathIgnore and now - m_LastRecvMessage >= path::alive_timeout)
       {
@@ -561,6 +601,8 @@ namespace llarp
         return false;
       if (_status == ePathTimeout)
       {
+        if (KeepDeadPaths())
+          return now >= ExpireTime();
         return now >= m_LastRecvMessage + PathReanimationTimeout;
       }
       if (_status == ePathEstablished or _status == ePathIgnore)
@@ -609,6 +651,11 @@ namespace llarp
         {
           r->TriggerPump();
           m_LastRecvMessage = r->Now();
+          // android (issue D): traffic on a kept timed-out path: the far end is back, so test the
+          // round trip now rather than at the next 20 s tick.
+          if (_status == ePathTimeout and KeepDeadPaths()
+              and m_LastRecvMessage - m_LastLatencyTestTime >= 2s)
+            SendLatencyMessage(r);
         }
       }
     }

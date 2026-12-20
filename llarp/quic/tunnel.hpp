@@ -198,6 +198,15 @@ namespace llarp::quic
     void
     probe_if_quiet(uint16_t pseudo_port);
 
+    // Liveness probe verdict after ProbeTimeout; `nudged`: already asked the session to move
+    // to another intro once (issue D).
+    void
+    arm_probe(
+        uint16_t pseudo_port,
+        std::chrono::steady_clock::time_point since,
+        std::weak_ptr<Connection> weak,
+        bool nudged);
+
     // Re-establish the quic connection of a tunnel whose previous one was lost.
     void
     redial(uint16_t pseudo_port);

@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <chrono>
 #include <memory>
 #include "endpoint.hpp"
@@ -361,6 +362,23 @@ namespace llarp
       if (ShouldPublishDescriptors(now))
       {
         RegenAndPublishIntroSet();
+      }
+      // Test hook (issue D): LOKINET_TEST_ABANDON_PATH=N fails, every N seconds, the path that last
+      // delivered remote data to us, locally only (the far end keeps it), as when a path fails its
+      // liveness check while clients still use its intro.  Never set in production.
+      static const llarp_time_t abandonEvery = [] {
+        const char* e = std::getenv("LOKINET_TEST_ABANDON_PATH");
+        return std::chrono::seconds{e ? std::atoi(e) : 0};
+      }();
+      if (abandonEvery > 0s and now - m_LastTestAbandon >= abandonEvery)
+      {
+        if (m_LastTestAbandon == 0s)
+          m_LastTestAbandon = now;
+        else if (auto p = m_LastDataPath.lock(); p and p->IsReady())
+        {
+          m_LastTestAbandon = now;
+          p->TestAbandon(now);
+        }
       }
       // decay introset lookup filter
       m_IntrosetLookupFilter.Decay(now);
@@ -1381,6 +1399,24 @@ namespace llarp
       Sessions().erase(t);
     }
 
+    llarp_time_t
+    Endpoint::ConvoTagLastRecv(const ConvoTag& tag) const
+    {
+      const auto itr = Sessions().find(tag);
+      return itr == Sessions().end() ? 0s : itr->second.lastRecv;
+    }
+
+    bool
+    Endpoint::NudgeSilentSession(ConvoTag tag)
+    {
+      for (auto& [addr, ctx] : m_state->m_RemoteSessions)
+      {
+        if (ctx->currentConvoTag == tag)
+          return ctx->ShiftSilentIntro(Now(), true);
+      }
+      return false;
+    }
+
     void
     Endpoint::ForgetConvoTag(ConvoTag tag)
     {
@@ -1422,6 +1458,7 @@ namespace llarp
     bool
     Endpoint::HandleHiddenServiceFrame(path::Path_ptr p, const ProtocolFrame& frame)
     {
+      m_LastDataPath = p;  // test hook (issue D)
       if (frame.R)
       {
         // handle discard

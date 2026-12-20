@@ -23,6 +23,7 @@ docker rm -f lokinet-test-snapp >/dev/null 2>&1 || true
 docker run -d --name lokinet-test-snapp \
     --cap-add NET_ADMIN --device /dev/net/tun \
     -e HOPS="$hops" -e LOKINET_NGTCP2_LOG="${LOKINET_NGTCP2_LOG:-}" -e LOGLEVEL="${LOGLEVEL:-info}" \
+    -e LOKINET_KEEP_DEAD_PATHS="${LOKINET_KEEP_DEAD_PATHS:-}" -e LOKINET_TEST_ABANDON_PATH="${LOKINET_TEST_ABANDON_PATH:-}" \
     -v lokinet-snapp-data:/var/lib/lokinet \
     lokinet-test-snapp >/dev/null
 
