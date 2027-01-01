@@ -1581,7 +1581,7 @@
      LogDebug("Next retransmit in ", expires_in.count(), "ms");
      retransmit_timer->stop();
      retransmit_timer->start(expires_in, 0ms);
-@@ -827,14 +998,30 @@
+@@ -827,14 +998,35 @@
      }
      if (fin)
      {
@@ -1602,6 +1602,11 @@
 +          LogWarn("Stream ", str->id(), " fin callback raised exception: ", e.what());
 +        }
 +      }
++    }
++    else if (str->credit_held)
++    {
++      // android (G58): the local reader is slow; keep this stream's credit until it catches up
++      str->held_credit += data.size();
      }
      else
      {
@@ -1615,7 +1620,7 @@
      return 0;
    }
  
-@@ -847,15 +1034,19 @@
+@@ -847,15 +1039,19 @@
      if (it == streams.end())
        return;
      auto& stream = *it->second;
@@ -1916,13 +1921,24 @@
    }
  
    void
-@@ -285,13 +294,15 @@
+@@ -285,13 +294,27 @@
        else
          assert(available() == 0);
      }
--    conn.io_ready();
 +    if (!conn_gone())
 +      conn.io_ready();
++  }
++
++  void
++  Stream::release_credit()
++  {
++    credit_held = false;
++    auto n = held_credit;
++    held_credit = 0;
++    if (n == 0 || is_closing || conn_gone())
++      return;
++    ngtcp2_conn_extend_max_stream_offset(conn, stream_id.id, n);
+     conn.io_ready();
    }
  
    void
@@ -1934,7 +1950,7 @@
    }
  
    void
-@@ -326,7 +337,8 @@
+@@ -326,7 +349,8 @@
      else if (error_code)
      {
        is_closing = is_shutdown = true;
@@ -1944,7 +1960,7 @@
      }
      else if (is_closing)
        LogDebug("Stream is already closing");
-@@ -336,7 +348,8 @@
+@@ -336,7 +360,8 @@
      if (is_shutdown)
        data_callback = {};
  
@@ -1981,7 +1997,7 @@
      // Queues a callback to be invoked when space becomes available for writing in the buffer.  The
      // callback should true if it completed, false if it still needs more buffer space.  If multiple
      // callbacks are queued they are invoked in order, space permitting.  The stored std::function
-@@ -264,8 +271,8 @@
+@@ -264,10 +271,28 @@
      {
        return std::static_pointer_cast<T>(
            std::holds_alternative<std::shared_ptr<void>>(user_data)
@@ -1991,8 +2007,28 @@
 +              : std::get<std::weak_ptr<void>>(user_data).lock());
      }
  
++    // android (G58): receive-side backpressure.  While held, data received on this stream does not
++    // give the sender new stream-level flow-control credit; the credit is kept in `held_credit` and
++    // returned by release_credit().  Used by the TCP tunnel when the local reader is slow, so a
++    // stalled reader caps what is buffered instead of letting the write queue grow without bound.
++    void
++    hold_credit(bool hold)
++    {
++      credit_held = hold;
++    }
++    bool
++    holding_credit() const
++    {
++      return credit_held;
++    }
++    // Stops holding and gives the sender back all credit held so far.
++    void
++    release_credit();
++
      // Returns a reference to the connection that owns this stream
-@@ -298,6 +305,18 @@
+     Connection&
+     get_connection()
+@@ -298,6 +323,18 @@
  
      Connection& conn;
  
@@ -2011,20 +2047,81 @@
      // Callback(s) to invoke once we have the requested amount of space available in the buffer.
      std::queue<unblocked_callback_t> unblocked_callbacks;
      void
+@@ -355,6 +392,9 @@
+ 
+     bool is_new{true};
+     bool is_closing{false};
++    // android (G58): see hold_credit()
++    bool credit_held{false};
++    uint64_t held_credit{0};
+     bool sent_fin{false};
+     bool is_shutdown{false};
+ 
 --- a/llarp/quic/tunnel.cpp
 +++ b/llarp/quic/tunnel.cpp
-@@ -80,17 +80,61 @@
+@@ -68,29 +68,107 @@
+         return;
+ 
+       // Try first to write immediately from the existing buffer to avoid needing an
+-      // allocation and copy:
+-      auto written = tcp->tryWrite(const_cast<char*>(data.data()), data.size());
+-      if (written < (int)data.size())
+-      {
++      // allocation and copy -- but only when nothing is queued, so the order is kept.
++      //
++      // android (G58): uvw's tryWrite() publishes an ErrorEvent for *any* negative result,
++      // including UV_EAGAIN (socket buffer full, or writes still queued).  Our ErrorEvent handler
++      // resets the stream, so a local reader that merely paused (e.g. ~24 s into a download) had
++      // its connection cut.  Call libuv directly and treat EAGAIN/ENOSYS as "nothing written".
++      if (tcp->writeQueueSize() == 0)
++      {
++        uv_buf_t buf = uv_buf_init(const_cast<char*>(data.data()), data.size());
++        auto written = uv_try_write(reinterpret_cast<uv_stream_t*>(tcp->raw()), &buf, 1);
++        if (written == UV_EAGAIN || written == UV_ENOSYS)
++          written = 0;
++        else if (written < 0)
++        {
++          // a real error: the same teardown as the ErrorEvent handler
++          LogWarn(
++              "write error [", uv_err_name(written), "] on local tcp; shutting down quic stream");
++          stream.close(tunnel::ERROR_TCP);
++          stream.data(nullptr);
++          tcp->data(nullptr);
++          if (!tcp->closing())
++            tcp->close();
++          return;
++        }
+         data.remove_prefix(written);
++      }
++      if (data.empty())
++        return;
+ 
+-        auto wdata = std::make_unique<char[]>(data.size());
+-        std::copy(data.begin(), data.end(), wdata.get());
+-        tcp->write(std::move(wdata), data.size());
++      auto wdata = std::make_unique<char[]>(data.size());
++      std::copy(data.begin(), data.end(), wdata.get());
++      tcp->write(std::move(wdata), data.size());
++
++      // android (G58): backpressure.  While the local reader is behind, stop giving the remote new
++      // credit on this stream; the WriteEvent handler resumes once the queue drains.
++      if (!stream.holding_credit() && tcp->writeQueueSize() >= tunnel::PAUSE_SIZE)
++      {
++        LogDebug(
++            "local reader slow (",
++            tcp->writeQueueSize(),
++            " bytes queued); pausing stream ",
++            stream.id());
++        stream.hold_credit(true);
        }
      }
  
 +    // Shuts down the write side of `tcp` once all queued writes are flushed (libuv runs a shutdown
 +    // request after pending writes), then -- if the stream has already let go of the socket --
 +    // closes it.  Safe to call more than once.
-     void
--    close_tcp_pair(quic::Stream& st, std::optional<uint64_t> /*errcode*/)
++    void
 +    shutdown_tcp_write(uvw::TCPHandle& tcp)
-     {
--      if (auto tcp = st.data<uvw::TCPHandle>())
++    {
 +      if (tcp.closing() || !tcp.writable())
 +        return;  // already shut down (or shutting down) or closing
 +      tcp.once<uvw::ShutdownEvent>([](const uvw::ShutdownEvent&, uvw::TCPHandle& t) {
@@ -2038,9 +2135,11 @@
 +    // The stream is fully finished (both directions, or reset).  Release the TCP socket without
 +    // dropping data still queued for it: uv_close() would cancel pending writes, so if the write
 +    // side isn't shut down yet we shut it down first and close in the ShutdownEvent handler.
-+    void
+     void
+-    close_tcp_pair(quic::Stream& st, std::optional<uint64_t> /*errcode*/)
 +    close_tcp_pair(quic::Stream& st, std::optional<uint64_t> errcode)
-+    {
+     {
+-      if (auto tcp = st.data<uvw::TCPHandle>())
 +      auto tcp = st.data<uvw::TCPHandle>();
 +      st.data(nullptr);
 +      if (!tcp)
@@ -2078,7 +2177,7 @@
      void
      install_stream_forwarding(uvw::TCPHandle& tcp, Stream& stream)
      {
-@@ -98,24 +142,30 @@
+@@ -98,24 +176,30 @@
        stream.weak_data(tcp.weak_from_this());
  
        tcp.clear();  // Clear any existing initial event handlers
@@ -2114,7 +2213,7 @@
              "ErrorEvent[",
              e.name(),
              ": ",
-@@ -131,10 +181,18 @@
+@@ -131,10 +215,27 @@
            stream->data(nullptr);
            tcp.data(nullptr);
          }
@@ -2123,6 +2222,15 @@
 +          tcp.close();  // previously leaked: the handle was never closed after an error
        });
        tcp.on<uvw::DataEvent>(on_outgoing_data);
++      // android (G58): resume a stream paused by on_incoming_data once the local reader catches up
++      tcp.on<uvw::WriteEvent>([](const uvw::WriteEvent&, uvw::TCPHandle& c) {
++        auto stream = c.data<Stream>();
++        if (stream && stream->holding_credit() && c.writeQueueSize() < tunnel::PAUSE_SIZE / 2)
++        {
++          LogDebug("local reader caught up; resuming stream ", stream->id());
++          stream->release_credit();
++        }
++      });
        stream.data_callback = on_incoming_data;
 +      stream.fin_callback = [](Stream& st) {
 +        if (auto tcp = st.data<uvw::TCPHandle>())
@@ -2134,7 +2242,7 @@
        stream.close_callback = close_tcp_pair;
      }
      // This initial data handler is responsible for pulling off the initial stream data that comes
-@@ -258,14 +316,14 @@
+@@ -258,14 +359,14 @@
          return false;
        }
  
@@ -2151,7 +2259,7 @@
            [&stream, to = *tunnel_to](const uvw::ErrorEvent&, uvw::TCPHandle&) {
              LogWarn("Failed to connect to ", to, ", shutting down quic stream");
              stream.close(tunnel::ERROR_CONNECT);
-@@ -275,8 +333,7 @@
+@@ -275,8 +376,7 @@
        // tunnel to let the other end know the connection was successful, then set up regular
        // stream handling to handle any other to/from data.
        tcp->once<uvw::ConnectEvent>(
@@ -2161,7 +2269,7 @@
              auto peer = tcp.peer();
              auto stream = streamw.lock();
              if (!stream)
-@@ -466,7 +523,13 @@
+@@ -466,7 +566,13 @@
          if (auto it = client_tunnels_.find(*pport); it != client_tunnels_.end())
          {
            it->second.pending_incoming.emplace(std::move(client));
@@ -2176,7 +2284,7 @@
            return;
          }
          tcp_tunnel.data(nullptr);
-@@ -511,7 +574,9 @@
+@@ -511,7 +617,9 @@
          return;
        SockAddr dest{maybe_convo->ToV6()};
        dest.setPort(port);
@@ -2187,7 +2295,7 @@
      };
  
      if (!maybe_remote)
-@@ -523,17 +588,25 @@
+@@ -523,17 +631,25 @@
            [this,
             after_path = std::move(after_path),
             pport = pport,
@@ -2213,7 +2321,7 @@
  
      // See if we have an existing convo tag we can use to start things immediately
      if (auto maybe_convo = service_endpoint_.GetBestConvoTagFor(remote))
-@@ -541,7 +614,35 @@
+@@ -541,7 +657,35 @@
      else
      {
        service_endpoint_.MarkAddressOutbound(remote);
@@ -2250,7 +2358,7 @@
      }
  
      return result;
-@@ -567,7 +668,21 @@
+@@ -567,7 +711,21 @@
        tcp.reset();
      }
      for (auto& conn : conns)
@@ -2273,7 +2381,7 @@
      conns.clear();
  
      while (not pending_incoming.empty())
-@@ -588,6 +703,7 @@
+@@ -588,6 +746,7 @@
      auto& [pport, tunnel] = row;
      assert(not tunnel.client);
      tunnel.client = std::make_unique<Client>(service_endpoint_, remote, pport);
@@ -2281,7 +2389,7 @@
      auto conn = tunnel.client->get_connection();
  
      conn->on_stream_available = [this, id = row.first](Connection&) {
-@@ -595,6 +711,220 @@
+@@ -595,6 +754,220 @@
        if (auto it = client_tunnels_.find(id); it != client_tunnels_.end())
          flush_pending_incoming(it->second);
      };
@@ -2502,7 +2610,7 @@
    }
  
    void
-@@ -673,7 +1003,17 @@
+@@ -673,7 +1046,17 @@
  
        if (not ep)
        {

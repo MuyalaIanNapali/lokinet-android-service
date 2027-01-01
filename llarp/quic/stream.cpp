@@ -299,6 +299,18 @@ namespace llarp::quic
   }
 
   void
+  Stream::release_credit()
+  {
+    credit_held = false;
+    auto n = held_credit;
+    held_credit = 0;
+    if (n == 0 || is_closing || conn_gone())
+      return;
+    ngtcp2_conn_extend_max_stream_offset(conn, stream_id.id, n);
+    conn.io_ready();
+  }
+
+  void
   Stream::io_ready()
   {
     if (!conn_gone())

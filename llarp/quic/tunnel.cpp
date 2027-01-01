@@ -68,15 +68,49 @@ namespace llarp::quic
         return;
 
       // Try first to write immediately from the existing buffer to avoid needing an
-      // allocation and copy:
-      auto written = tcp->tryWrite(const_cast<char*>(data.data()), data.size());
-      if (written < (int)data.size())
+      // allocation and copy -- but only when nothing is queued, so the order is kept.
+      //
+      // android (G58): uvw's tryWrite() publishes an ErrorEvent for *any* negative result,
+      // including UV_EAGAIN (socket buffer full, or writes still queued).  Our ErrorEvent handler
+      // resets the stream, so a local reader that merely paused (e.g. ~24 s into a download) had
+      // its connection cut.  Call libuv directly and treat EAGAIN/ENOSYS as "nothing written".
+      if (tcp->writeQueueSize() == 0)
       {
+        uv_buf_t buf = uv_buf_init(const_cast<char*>(data.data()), data.size());
+        auto written = uv_try_write(reinterpret_cast<uv_stream_t*>(tcp->raw()), &buf, 1);
+        if (written == UV_EAGAIN || written == UV_ENOSYS)
+          written = 0;
+        else if (written < 0)
+        {
+          // a real error: the same teardown as the ErrorEvent handler
+          LogWarn(
+              "write error [", uv_err_name(written), "] on local tcp; shutting down quic stream");
+          stream.close(tunnel::ERROR_TCP);
+          stream.data(nullptr);
+          tcp->data(nullptr);
+          if (!tcp->closing())
+            tcp->close();
+          return;
+        }
         data.remove_prefix(written);
+      }
+      if (data.empty())
+        return;
 
-        auto wdata = std::make_unique<char[]>(data.size());
-        std::copy(data.begin(), data.end(), wdata.get());
-        tcp->write(std::move(wdata), data.size());
+      auto wdata = std::make_unique<char[]>(data.size());
+      std::copy(data.begin(), data.end(), wdata.get());
+      tcp->write(std::move(wdata), data.size());
+
+      // android (G58): backpressure.  While the local reader is behind, stop giving the remote new
+      // credit on this stream; the WriteEvent handler resumes once the queue drains.
+      if (!stream.holding_credit() && tcp->writeQueueSize() >= tunnel::PAUSE_SIZE)
+      {
+        LogDebug(
+            "local reader slow (",
+            tcp->writeQueueSize(),
+            " bytes queued); pausing stream ",
+            stream.id());
+        stream.hold_credit(true);
       }
     }
 
@@ -185,6 +219,15 @@ namespace llarp::quic
           tcp.close();  // previously leaked: the handle was never closed after an error
       });
       tcp.on<uvw::DataEvent>(on_outgoing_data);
+      // android (G58): resume a stream paused by on_incoming_data once the local reader catches up
+      tcp.on<uvw::WriteEvent>([](const uvw::WriteEvent&, uvw::TCPHandle& c) {
+        auto stream = c.data<Stream>();
+        if (stream && stream->holding_credit() && c.writeQueueSize() < tunnel::PAUSE_SIZE / 2)
+        {
+          LogDebug("local reader caught up; resuming stream ", stream->id());
+          stream->release_credit();
+        }
+      });
       stream.data_callback = on_incoming_data;
       stream.fin_callback = [](Stream& st) {
         if (auto tcp = st.data<uvw::TCPHandle>())

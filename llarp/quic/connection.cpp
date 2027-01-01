@@ -1014,6 +1014,11 @@ namespace llarp::quic
         }
       }
     }
+    else if (str->credit_held)
+    {
+      // android (G58): the local reader is slow; keep this stream's credit until it catches up
+      str->held_credit += data.size();
+    }
     else
     {
       ngtcp2_conn_extend_max_stream_offset(*this, id.id, data.size());

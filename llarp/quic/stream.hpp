@@ -275,6 +275,24 @@ namespace llarp::quic
               : std::get<std::weak_ptr<void>>(user_data).lock());
     }
 
+    // android (G58): receive-side backpressure.  While held, data received on this stream does not
+    // give the sender new stream-level flow-control credit; the credit is kept in `held_credit` and
+    // returned by release_credit().  Used by the TCP tunnel when the local reader is slow, so a
+    // stalled reader caps what is buffered instead of letting the write queue grow without bound.
+    void
+    hold_credit(bool hold)
+    {
+      credit_held = hold;
+    }
+    bool
+    holding_credit() const
+    {
+      return credit_held;
+    }
+    // Stops holding and gives the sender back all credit held so far.
+    void
+    release_credit();
+
     // Returns a reference to the connection that owns this stream
     Connection&
     get_connection()
@@ -374,6 +392,9 @@ namespace llarp::quic
 
     bool is_new{true};
     bool is_closing{false};
+    // android (G58): see hold_credit()
+    bool credit_held{false};
+    uint64_t held_credit{0};
     bool sent_fin{false};
     bool is_shutdown{false};
 

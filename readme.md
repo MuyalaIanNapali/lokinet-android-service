@@ -63,7 +63,9 @@ The helper sends a `hello` event (with `protocol`, `version`, currently
 `0.9.16-android.1`, and `features`, currently `["udp_peer"]`), then `state` events (`bootstrapping`, `ready`, or `failed` if not ready
 after 300 s). Each request carries an integer `id` and gets a reply with `ok` and, on failure,
 `error` and `message`. Concurrent requests for the same destination share one
-tunnel. Closing stdin makes it exit. The full contract (fields, errors, lifecycle) lives with
+tunnel. A `tcp` tunnel keeps working if the app stops reading for a while: the helper stops
+giving the server more credit once 64 KiB is queued for the app, and resumes when it reads
+again, so memory stays bounded and the connection is not cut. Closing stdin makes it exit. The full contract (fields, errors, lifecycle) lives with
 the app that uses it.
 
 **Direct peer relay (`udp_peer`).** `{"id":7,"op":"udp_peer","host":"<peer>.loki","port":5000}`
