@@ -4,6 +4,12 @@ directly between two clients (`udp_peer`).
 
     python3 -I tools/call-latency.py snapp  HELPER SNAPP.loki OUTDIR [SECONDS] [ECHO_PORT]
     python3 -I tools/call-latency.py direct HELPER OUTDIR [SECONDS] [PEER_PORT]
+    python3 -I tools/call-latency.py hijack HELPER OUTDIR
+
+`hijack`: the `direct` set-up, 100 s.  From 30-40 s another local socket sends to A's relay port;
+          at 60 s A's app moves to a new socket.  Passes if the other socket gets nothing and
+          nothing of it reaches B, the call carries on, and the new socket takes over within 20 s
+          (F43).
 
 `snapp`:  one helper; 160-byte packets every 20 ms to the SNApp's UDP echo (default :7000).
 `direct`: two helpers (A and B) on this machine.  Each opens `udp_peer` to the other; B's app echoes
@@ -128,6 +134,89 @@ def measure(sock, dest, seconds, outdir):
         pct(0.99), steady[0])
 
 
+MARKER = b"INTRUDER"
+
+
+def hijack(dest, outdir, total=100.0, intrude=(30.0, 40.0), move_at=60.0):
+    """F43: the app's socket sends call-rate packets; from `intrude` a second local socket sends one
+    marker packet a second to the same relay port; at `move_at` the app moves to a new socket.
+    The intruder must get nothing, its markers must not reach the peer (B echoes everything, so a
+    forwarded marker would come back), the call must carry on, and the new socket must take over
+    within 20 s (the helper waits for 15 s of silence from the old one)."""
+    sa = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); sa.bind(("127.0.0.1", 0))
+    sa2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); sa2.bind(("127.0.0.1", 0))
+    si = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); si.bind(("127.0.0.1", 0))
+    start = time.time()
+    sent = {}
+    got = {}                       # seq -> (socket name, t_recv)
+    counts = {"sa": 0, "sa2": 0, "si": 0, "markers": 0}
+    first_sa2 = [None]
+    stop = threading.Event()
+    lock = threading.Lock()
+
+    def rx(sock, name):
+        sock.settimeout(0.5)
+        while not stop.is_set():
+            try:
+                data = sock.recv(2048)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with lock:
+                counts[name] += 1
+                if data.startswith(MARKER):
+                    counts["markers"] += 1
+                    continue
+                if len(data) >= 16:
+                    seq, ts = struct.unpack("!Qd", data[:16])
+                    got.setdefault(seq, (name, time.time() - start))
+                    if name == "sa2" and first_sa2[0] is None:
+                        first_sa2[0] = time.time() - start
+    for sock, name in ((sa, "sa"), (sa2, "sa2"), (si, "si")):
+        threading.Thread(target=rx, args=(sock, name), daemon=True).start()
+
+    seq = 0
+    next_t = time.time()
+    next_intr = intrude[0]
+    while time.time() - start < total:
+        t = time.time() - start
+        sock = sa if t < move_at else sa2
+        sent[seq] = t
+        try:
+            sock.sendto(struct.pack("!Qd", seq, time.time()) + b"\0" * (PKT - 16), dest)
+        except OSError:
+            pass
+        if intrude[0] <= t < intrude[1] and t >= next_intr:
+            si.sendto(MARKER + b"\0" * (PKT - len(MARKER)), dest)
+            next_intr += 1.0
+        seq += 1
+        next_t += INTERVAL
+        time.sleep(max(0, next_t - time.time()))
+    time.sleep(3)
+    stop.set()
+
+    def loss(a, b):
+        n = [q for q, t in sent.items() if a <= t < b]
+        r = [q for q in n if q in got]
+        return 100.0 * (1 - len(r) / max(1, len(n)))
+    base = loss(10, intrude[0])
+    during = loss(intrude[0], intrude[1] + 5)
+    took = None if first_sa2[0] is None else first_sa2[0] - move_at
+    with open(os.path.join(outdir, "hijack.txt"), "w") as f:
+        f.write("counts %s\nloss before %.1f during %.1f\ntakeover %s\n" % (counts, base, during, took))
+    checks = {
+        "intruder_got_nothing": counts["si"] == 0,
+        "no_marker_echoed": counts["markers"] == 0,
+        "call_carried_on": during < 10,
+        "new_socket_within_20s": took is not None and took <= 20,
+    }
+    ok = all(checks.values())
+    return "RESULT %s %s intruder_rx=%d markers_back=%d loss_before=%.1f%% loss_during=%.1f%% takeover=%s" % (
+        "PASS" if ok else "FAIL", " ".join(k for k, v in checks.items() if not v) or "all checks ok",
+        counts["si"], counts["markers"], base, during, "none" if took is None else "%.1fs" % took)
+
+
 def main():
     mode = sys.argv[1]
     if mode == "snapp":
@@ -149,7 +238,7 @@ def main():
             h.stop()
         return 0
 
-    if mode == "direct":
+    if mode in ("direct", "hijack"):
         helper, outdir = sys.argv[2], sys.argv[3]
         seconds = float(sys.argv[4]) if len(sys.argv) > 4 else 300
         port = int(sys.argv[5]) if len(sys.argv) > 5 else 5000
@@ -180,10 +269,13 @@ def main():
                     except OSError:
                         return
             threading.Thread(target=echo, daemon=True).start()
-            t0 = time.time()
-            sa = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sa.bind(("127.0.0.1", 0))
-            print(measure(sa, ("127.0.0.1", ra["local_port"]), seconds, outdir), flush=True)
+            dest = ("127.0.0.1", ra["local_port"])
+            if mode == "direct":
+                sa = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sa.bind(("127.0.0.1", 0))
+                print(measure(sa, dest, seconds, outdir), flush=True)
+            else:
+                print(hijack(dest, outdir), flush=True)
             # closing the last peer relay stops publishing
             print("close A:", a.call("close", local_port=ra["local_port"]).get("ok"),
                   "close B:", b.call("close", local_port=rb["local_port"]).get("ok"), flush=True)

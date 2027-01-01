@@ -70,9 +70,11 @@ the app that uses it.
 replies `{"id":7,"ok":true,"local_port":40125,"role":"caller"}`:
 - **Ports:** both clients open `udp_peer` to each other with the same `port`, which must be below
   10000. Each then binds that Lokinet UDP port, accepting flows only from the other's address.
-- **The app's socket:** the app sends to `127.0.0.1:local_port`, and replies go to the newest
-  local source port that sent there. Up to 32 packets that arrive before the app has sent
-  anything are queued.
+- **The app's socket:** the app sends to `127.0.0.1:local_port`. The first local source port that
+  sends there owns the relay and gets the replies. Another port takes over only once the owner
+  has sent nothing for 15 s (WebRTC's new socket after a network change); until then packets from
+  other local ports are dropped, so another app on the phone cannot draw a running call's media
+  or send into it. Up to 32 packets that arrive before the app has sent anything are queued.
 - **Roles:** only the client with the lower `.loki` address dials (`role: caller`). The other
   answers (`answerer`), and publishes its introset while any answerer relay is open, so the
   caller can find it.

@@ -1,5 +1,5 @@
 # base: 72902c93af89b8b0eedb698318a8ec9237fa46a1
-# generated: 2026-12-20T07:41:39Z
+# generated: 2027-01-01T06:33:14Z
 # sha256: ea811c54240cb77ffdd2637039f250109c09d9309b8b2c41d5261dc6417d04b5
 M external/ngtcp2/lib/ngtcp2_conn.c
 M include/lokinet/lokinet_context.h

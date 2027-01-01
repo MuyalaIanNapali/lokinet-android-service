@@ -455,8 +455,10 @@ namespace
     //
     // Both clients bind the same Lokinet UDP port and accept flows only from each other's .loki
     // address, so A:P <-> B:P is one flow in each direction.  The app's loopback socket sends to
-    // `local_port`; the newest app source port gets the replies (packets that arrive before the app
-    // has sent anything are queued, a few).
+    // `local_port`; the first local source port that sends there owns the relay and gets the replies
+    // (packets that arrive before it are queued, a few).  Another port takes over only once the owner
+    // has been silent for PEER_APP_TAKEOVER (WebRTC's new socket after a network change); until then
+    // other local senders are ignored, so another app cannot draw a running call's media (F43).
     //
     // Only one side dials: two sessions in opposite directions confuse both ends (each answers on
     // its own outbound session, so the other's outbound session sees nothing back and is dropped as
@@ -475,6 +477,8 @@ namespace
         std::mutex m;
         sockaddr_in app{};
         bool have_app = false;
+        clk::time_point app_last{};          // the owner's last packet
+        clk::time_point last_foreign_log{};
         std::deque<std::string> pending;
         bool caller = false;
         std::atomic<bool> closed{false};
@@ -485,6 +489,7 @@ namespace
     constexpr size_t PEER_PENDING_MAX = 32;
     constexpr auto PEER_ESTABLISH_TIMEOUT = 60s;
     constexpr auto PEER_ESTABLISH_RETRY = 6s;  // > Lokinet's 5 s repeat-lookup filter
+    constexpr auto PEER_APP_TAKEOVER = 15s;    // owner silence before another local port may take over
 
     std::map<uint16_t, std::shared_ptr<PeerRelay>> g_peer_by_local;          // under g_udp_mutex
     std::map<std::pair<std::string, uint16_t>, uint16_t> g_peer_by_remote;  // under g_udp_mutex
@@ -556,15 +561,35 @@ namespace
     {
         {
             std::lock_guard l{relay.m};
-            relay.app = src;
+            const auto now = clk::now();
             if (!relay.have_app)
             {
+                relay.app = src;
                 relay.have_app = true;
                 for (auto& pkt : relay.pending)
                     ::sendto(relay.fd, pkt.data(), pkt.size(), 0, reinterpret_cast<const sockaddr*>(&relay.app),
                              sizeof(relay.app));
                 relay.pending.clear();
             }
+            else if (src.sin_port != relay.app.sin_port)
+            {
+                if (now - relay.app_last < PEER_APP_TAKEOVER)
+                {
+                    // android (G56/F43): another local sender while the owner is active: ignore it
+                    if (now - relay.last_foreign_log >= 10s)
+                    {
+                        relay.last_foreign_log = now;
+                        helper_log("udp peer " + std::to_string(relay.port)
+                                   + ": ignored a packet from another local port");
+                    }
+                    return;
+                }
+                helper_log("udp peer " + std::to_string(relay.port) + ": app socket moved (port "
+                           + std::to_string(ntohs(relay.app.sin_port)) + " -> " + std::to_string(ntohs(src.sin_port))
+                           + ")");
+                relay.app = src;
+            }
+            relay.app_last = now;
         }
         if (lokinet_udp_flow_send(&relay.remote, data, n, g_ctx) != 0 && relay.caller
             && clk::now() - relay.last_establish > PEER_ESTABLISH_RETRY)
