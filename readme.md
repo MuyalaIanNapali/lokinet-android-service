@@ -75,6 +75,13 @@ replies `{"id":7,"ok":true,"local_port":40125,"role":"caller"}`:
   has sent nothing for 15 s (WebRTC's new socket after a network change); until then packets from
   other local ports are dropped, so another app on the phone cannot draw a running call's media
   or send into it. Up to 32 packets that arrive before the app has sent anything are queued.
+- **The app's own ports (`peer_ports`, feature `peer_ports`):**
+  `{"id":8,"op":"peer_ports","local_port":40125,"ports":[46231]}` → `{"id":8,"ok":true}`. `ports`
+  are the app's own `127.0.0.1` UDP source ports, 1 to 16 of them; each request replaces the
+  list, and an empty list is refused (`bad_request`). Once a list is set, packets from every
+  other port are dropped, and what the peer sends goes to the listed port that sent last, with
+  no waiting time: a new socket after a network change takes over at once, even while the old
+  one still sends. Without a list the 15 s rule above applies.
 - **Roles:** only the client with the lower `.loki` address dials (`role: caller`). The other
   answers (`answerer`), and publishes its introset while any answerer relay is open, so the
   caller can find it.

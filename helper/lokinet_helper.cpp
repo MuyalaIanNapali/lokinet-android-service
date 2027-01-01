@@ -459,6 +459,9 @@ namespace
     // (packets that arrive before it are queued, a few).  Another port takes over only once the owner
     // has been silent for PEER_APP_TAKEOVER (WebRTC's new socket after a network change); until then
     // other local senders are ignored, so another app cannot draw a running call's media (F43).
+    // With `peer_ports` the app names its own source ports instead: only those are accepted, and the
+    // one that sent last gets the replies at once (a new socket after a network change while the old
+    // one still sends).
     //
     // Only one side dials: two sessions in opposite directions confuse both ends (each answers on
     // its own outbound session, so the other's outbound session sees nothing back and is dropped as
@@ -479,6 +482,8 @@ namespace
         bool have_app = false;
         clk::time_point app_last{};          // the owner's last packet
         clk::time_point last_foreign_log{};
+        bool have_ports = false;              // peer_ports given: only these source ports
+        std::set<uint16_t> ports;             // host order
         std::deque<std::string> pending;
         bool caller = false;
         std::atomic<bool> closed{false};
@@ -562,7 +567,31 @@ namespace
         {
             std::lock_guard l{relay.m};
             const auto now = clk::now();
-            if (!relay.have_app)
+            if (relay.have_ports)
+            {
+                // android (peer_ports): the app's own ports; the listed port that sent last gets the replies
+                if (!relay.ports.count(ntohs(src.sin_port)))
+                {
+                    if (now - relay.last_foreign_log >= 10s)
+                    {
+                        relay.last_foreign_log = now;
+                        helper_log("udp peer " + std::to_string(relay.port)
+                                   + ": ignored a packet from an unlisted local port");
+                    }
+                    return;
+                }
+                relay.app = src;
+                relay.app_last = now;
+                if (!relay.have_app)
+                {
+                    relay.have_app = true;
+                    for (auto& pkt : relay.pending)
+                        ::sendto(relay.fd, pkt.data(), pkt.size(), 0,
+                                 reinterpret_cast<const sockaddr*>(&relay.app), sizeof(relay.app));
+                    relay.pending.clear();
+                }
+            }
+            else if (!relay.have_app)
             {
                 relay.app = src;
                 relay.have_app = true;
@@ -665,6 +694,47 @@ namespace
         helper_log("udp peer relay " + std::to_string(*port) + " on 127.0.0.1:" + std::to_string(relay->local_port)
                    + (relay->caller ? " (caller)" : " (answerer)"));
         reply_ok(id, {{"local_port", relay->local_port}, {"role", relay->caller ? "caller" : "answerer"}});
+    }
+
+    constexpr size_t PEER_PORTS_MAX = 16;
+
+    // android (peer_ports): the app names its own source ports for a direct relay; replaces any list.
+    void op_peer_ports(int64_t id, const json& req)
+    {
+        auto lp = valid_port(req.value("local_port", json{}));
+        if (!lp)
+            return reply_err(id, "bad_request", "local_port must be 1-65535");
+        auto list = req.value("ports", json{});
+        if (!list.is_array() || list.empty() || list.size() > PEER_PORTS_MAX)
+            return reply_err(id, "bad_request", "ports must list 1-" + std::to_string(PEER_PORTS_MAX) + " ports");
+        std::set<uint16_t> ports;
+        for (const auto& j : list)
+        {
+            auto v = valid_port(j);
+            if (!v)
+                return reply_err(id, "bad_request", "ports must be 1-65535");
+            ports.insert(*v);
+        }
+        std::shared_ptr<PeerRelay> relay;
+        {
+            std::lock_guard l{g_udp_mutex};
+            auto it = g_peer_by_local.find(*lp);
+            if (it == g_peer_by_local.end())
+                return reply_err(id, "bad_request", "no direct relay on that local_port");
+            relay = it->second;
+        }
+        {
+            std::lock_guard l{relay->m};
+            relay->ports = std::move(ports);
+            relay->have_ports = true;
+            if (relay->have_app && !relay->ports.count(ntohs(relay->app.sin_port)))
+                relay->have_app = false;  // replies wait (queued) for a listed port
+            std::string names;
+            for (auto p : relay->ports)
+                names += (names.empty() ? "" : ",") + std::to_string(p);
+            helper_log("udp peer " + std::to_string(relay->port) + ": app ports " + names);
+        }
+        reply_ok(id);
     }
 
     bool close_peer(uint16_t local_port)
@@ -902,6 +972,8 @@ namespace
                 op_udp(id, req);
             else if (op == "udp_peer")
                 op_udp_peer(id, req);
+            else if (op == "peer_ports")
+                op_peer_ports(id, req);
             else if (op == "status")
             {
                 char* addr = lokinet_address(g_ctx);
@@ -1005,7 +1077,7 @@ int main(int argc, char** argv)
         lokinet_set_netid(netid.c_str());
 
     emit(json{{"ev", "hello"}, {"protocol", PROTOCOL_VERSION}, {"version", HELPER_VERSION},
-              {"features", json::array({"udp_peer"})}});
+              {"features", json::array({"udp_peer", "peer_ports"})}});
 
     g_ctx = lokinet_context_new();
     if (int err = lokinet_set_data_dir(data_dir.c_str(), g_ctx))
